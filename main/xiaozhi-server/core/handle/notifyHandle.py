@@ -27,6 +27,7 @@ from typing import Optional
 from config.logger import setup_logging
 from core.device_registry import registry
 from core.handle.intentHandler import speak_txt
+from core.handle.sendAudioHandle import send_tts_message
 
 TAG = __name__
 
@@ -177,6 +178,10 @@ class NotifyHub:
             "推送说话（%s）-> %s: %s", item.source or "api", item.emotion, item.text
         )
         conn.client_is_speaking = True
+        # An idle board is not in Speaking yet: the firmware enters it on `tts start`
+        # (application.cc), and drops audio that arrives in any other state. The normal
+        # conversation path sends this via send_stt_message, which a push never calls.
+        await send_tts_message(conn, "start")
         speak_txt(conn, item.text)
         await self._wait_spoken(conn, item)
 
