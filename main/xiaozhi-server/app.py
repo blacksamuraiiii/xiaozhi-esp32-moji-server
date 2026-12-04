@@ -75,6 +75,10 @@ async def main():
     # 启动 WebSocket 服务器
     ws_server = WebSocketServer(config)
     ws_task = asyncio.create_task(ws_server.start())
+    # 启动消息中台（/api/notify 的队列与串行发送 worker）
+    from core.handle.notifyHandle import notify_hub
+
+    notify_hub.start()
     # 启动 Simple http 服务器
     ota_server = SimpleHttpServer(config)
     ota_task = asyncio.create_task(ota_server.start())

@@ -219,6 +219,11 @@ class ConnectionHandler:
             )
 
             self.device_id = self.headers.get("device-id", None)
+            # The push API addresses boards by this id; register before any message is read
+            # so an early /api/notify can already find the connection.
+            from core.device_registry import registry
+
+            registry.register(self.device_id, self)
 
             # 认证通过,继续处理
             self.websocket = ws
@@ -1558,6 +1563,10 @@ class ConnectionHandler:
     async def close(self, ws=None):
         """资源清理方法"""
         try:
+            from core.device_registry import registry
+
+            registry.unregister(getattr(self, "device_id", None), self)
+
             # 清理 VAD 连接资源
             if (
                     hasattr(self, "vad")
