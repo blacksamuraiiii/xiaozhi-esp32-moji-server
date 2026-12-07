@@ -24,6 +24,9 @@ async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
         if not hasattr(conn, "vad_resume_task") or conn.vad_resume_task.done():
             conn.vad_resume_task = asyncio.create_task(resume_vad_detection(conn))
         return
+    # 通知播音期间不接插话：既不让 VAD/AEC 触发打断，也不把识别结果送进新一轮对话
+    if getattr(conn, "notify_speaking", False):
+        return
     # 服务端AEC功能需要实时触发打断
     if conn.client_aec and have_voice:
         if conn.client_is_speaking and conn.client_listen_mode != "manual":
@@ -41,7 +44,12 @@ async def resume_vad_detection(conn: "ConnectionHandler"):
 
 
 async def startToChat(conn: "ConnectionHandler", text, speaker=None):
-    """speaker: 本轮声纹身份快照，随调用链传递。"""
+    # speaker: 本轮声纹身份快照，随调用链传递。
+    # 通知正在播：这句要么是提醒的残留回声，要么是用户插话；两种情况都不该起新一轮，
+    # 否则 chat() 会换 sentence_id，把提醒剩下的音频静默丢掉。
+    if getattr(conn, "notify_speaking", False):
+        conn.logger.bind(tag=TAG).info("通知播放中，忽略本轮识别结果")
+        return
     # 检查输入是否是JSON格式（包含说话人信息）
     speaker_name = None
     actual_text = text

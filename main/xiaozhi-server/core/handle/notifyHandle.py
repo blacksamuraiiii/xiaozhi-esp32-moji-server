@@ -319,6 +319,10 @@ class NotifyHub:
         # 说完在 finally 里恢复（计划 S3 规则 4）。
         prev_mode = getattr(conn, "client_listen_mode", "auto")
         conn.client_listen_mode = "manual"
+        # 标记“正在播通知”：receiveAudioHandle 见到它就丢掉麦克风结果，连新一轮对话都不
+        # 起——只切 manual 只挡得住 abort，挡不住“识别出新问题→chat() 换 sentence_id→
+        # 提醒剩余音频被当旧句子丢掉”。
+        conn.notify_speaking = True
         try:
             # New turn identity: the previous one may still be referenced by a dying TTS
             # worker, and reusing it makes the worker drop this sentence's audio.
@@ -368,6 +372,7 @@ class NotifyHub:
             return False
         finally:
             conn.client_listen_mode = prev_mode
+            conn.notify_speaking = False
 
     async def _speak_cached(self, conn, item: NotifyItem, path: str) -> bool:
         try:
