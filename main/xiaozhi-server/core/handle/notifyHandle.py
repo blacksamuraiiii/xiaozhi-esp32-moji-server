@@ -188,13 +188,17 @@ class NotifyHub:
             f"推送说话（{item.source or 'api'}）-> {item.emotion}: {item.text}"
         )
         conn.client_is_speaking = True
+        # 通知播完即断链：设备 tts stop 后停在 listening（麦克风开着挂 120 秒），
+        # 每推一条就留一个敞开的聆听态。置 close_after_chat 让 LAST 收尾时
+        # stop+close，设备回 standby 等下一次唤醒（断链自愈路径今早已实证）。
+        conn.close_after_chat = True
         # An idle board is not in Speaking yet: the firmware enters it on `tts start`
         # (application.cc), and drops audio that arrives in any other state. The normal
         # conversation path sends this via send_stt_message, which a push never calls.
         await send_tts_message(conn, "start")
 
         # 固定话术命中缓存：直发预生成音频，跳过 EdgeTTS 现合成。
-        # 收尾序列复刻 TTS worker：LAST 帧 → tts stop → 说话态复位。
+        # LAST 走 sendAudioHandle 的收尾（tts stop + close_after_chat 断链）。
         cached_audio = FIXED_NOTIFY_AUDIO.get(item.text)
         if cached_audio:
             self._logger.bind(tag=TAG).info(f"固定话术走本地缓存: {item.text}")
@@ -202,7 +206,6 @@ class NotifyHub:
             conn.dialogue.put(Message(role="assistant", content=item.text))
             await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, item.text)
             await sendAudioMessage(conn, SentenceType.LAST, [], None)
-            await send_tts_message(conn, "stop", None)
             conn.client_is_speaking = False
             return
 
