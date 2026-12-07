@@ -10,10 +10,17 @@ producers on one connection:
   id and takes the connection over for its duration. Sending it in the middle of a
   conversation would therefore *silently* kill that conversation's remaining audio -
   hence the idle wait below, which is a correctness requirement, not politeness.
-* `client_is_speaking` stays True while the notification speaks. The server otherwise
-  treats the microphone as an idle user and a stray word can abort the reminder.
+* `client_is_speaking` alone does NOT protect a notification from barge-in: upstream
+  aborts whenever the user speaks while it is True. The worker therefore switches
+  `client_listen_mode` to "manual" for the duration of the notification (plan S3 rule 4)
+  and restores it afterwards.
 * `calling` / `close_after_chat` are honoured because they change what the stop message
   means (a call keeps the channel open; a pending close disconnects after the sentence).
+
+A pushed notification is not fire-and-forget: a board that is offline or busy gets the
+item re-queued (bounded retries, TTL) instead of silently dropped, and the LAST-sentence
+close in sendAudioHandle consults `pending` before hanging up, so back-to-back pushes
+reuse one connection instead of racing a 14 s reconnect.
 
 Silent pushes use the firmware's `alert` message: face + text, no audio, no TTS.
 """
@@ -41,12 +48,20 @@ FIXED_NOTIFY_AUDIO = {
     "Hermes 任务已完成": "config/assets/hook_notify_done.wav",
     "Hermes 需要你授权": "config/assets/hook_notify_approval.wav",
     "Hermes 需要你做出选择": "config/assets/hook_notify_clarify.wav",
+    # DSH（Windows 侧 agent/DSH 插件）的三句；文本必须与插件 texts.* 逐字一致。
+    "DSH 任务已完成": "config/assets/dsh_notify_done.wav",
+    "DSH 需要你授权": "config/assets/dsh_notify_approval.wav",
+    "DSH 需要你做出选择": "config/assets/dsh_notify_clarify.wav",
 }
 
 QUEUE_DEPTH = 64
 IDLE_WAIT_SECONDS = 120
 SPEAK_TIMEOUT_SECONDS = 120
 IDLE_POLL_SECONDS = 0.2
+OFFLINE_RETRY_DELAY = 6.0
+MAX_ATTEMPTS = 4
+# 排队过期：板子长时间连不上时，过时的提醒不再说（计划 P2.5，默认 30 分钟）。
+ITEM_TTL_SECONDS = 1800
 
 # Names the firmware's emoji collection carries (28): the 16 EMOJI_MAP values plus the
 # status faces. An unknown name makes the board keep the previous face without a word of
@@ -63,14 +78,43 @@ KINDS = {"speak", "silent"}
 
 
 class NotifyItem:
-    __slots__ = ("device_id", "text", "emotion", "kind", "source")
+    __slots__ = (
+        "device_id", "text", "emotion", "kind", "source",
+        "close_after", "enqueued_at", "attempts",
+    )
 
-    def __init__(self, device_id: str, text: str, emotion: str, kind: str, source: str = ""):
+    def __init__(
+        self,
+        device_id: str,
+        text: str,
+        emotion: str,
+        kind: str,
+        source: str = "",
+        close_after: bool = True,
+    ):
         self.device_id = device_id
         self.text = text
         self.emotion = emotion
         self.kind = kind
         self.source = source
+        # 说完是否断链。默认保持 v0.1 的单次会话行为；提问类提醒可传 False 继续听。
+        self.close_after = close_after
+        self.enqueued_at = 0.0
+        self.attempts = 0
+
+    def same_push(self, other: "NotifyItem") -> bool:
+        return (
+            self.device_id == other.device_id
+            and self.text == other.text
+            and self.emotion == other.emotion
+            and self.kind == other.kind
+        )
+
+    def expired(self) -> bool:
+        return (
+            self.enqueued_at > 0
+            and time.monotonic() - self.enqueued_at > ITEM_TTL_SECONDS
+        )
 
 
 def is_idle(conn) -> bool:
@@ -91,6 +135,8 @@ class NotifyHub:
     def __init__(self) -> None:
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_DEPTH)
         self._worker: Optional[asyncio.Task] = None
+        self._inflight: Optional[NotifyItem] = None
+        self._failed = 0
         self._logger = setup_logging()
 
     def start(self) -> None:
@@ -99,27 +145,79 @@ class NotifyHub:
             self._logger.bind(tag=TAG).info("通知中台已启动（队列深度 {}）", QUEUE_DEPTH)
 
     def submit(self, item: NotifyItem) -> bool:
+        if not item.enqueued_at:
+            item.enqueued_at = time.monotonic()
+        # 去重（计划 F3 / fusion msg_uid 思路）：同一设备、同一句话已在队里或正在说，
+        # 就不再排一遍——hook 重复触发或两边同时推同一件事时板子不该说两遍。
+        duplicate = self._inflight is not None and self._inflight.same_push(item)
+        if not duplicate:
+            for queued in tuple(getattr(self._queue, "_queue", ())):  # 待处理条目快照
+                if queued.same_push(item):
+                    duplicate = True
+                    break
+        if duplicate:
+            self._logger.bind(tag=TAG).info(
+                f"重复通知，忽略（设备 {item.device_id}）: {item.text}"
+            )
+            return False
+
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
-            self._logger.bind(tag=TAG).warning(
-                f"通知队列已满，丢弃最旧的一条（设备 {item.device_id}）"
-            )
             try:
-                self._queue.get_nowait()
+                dropped = self._queue.get_nowait()
                 self._queue.task_done()
+                self._logger.bind(tag=TAG).warning(
+                    f"通知队列已满，丢弃最旧的一条（设备 {dropped.device_id}）: {dropped.text}"
+                )
             except asyncio.QueueEmpty:
                 pass
             self._queue.put_nowait(item)
         return True
 
+    def _requeue_later(self, item: NotifyItem, reason: str) -> None:
+        """把条目延后重排，不阻塞其它设备的通知。"""
+        item.attempts += 1
+        self._logger.bind(tag=TAG).warning(
+            f"{reason}，{OFFLINE_RETRY_DELAY:.0f} 秒后重排"
+            f"（第 {item.attempts}/{MAX_ATTEMPTS} 次，设备 {item.device_id}）: {item.text}"
+        )
+
+        async def _later() -> None:
+            await asyncio.sleep(OFFLINE_RETRY_DELAY)
+            self.submit(item)
+
+        asyncio.create_task(_later(), name="notify-retry")
+
+    def _drop(self, item: NotifyItem, reason: str) -> None:
+        self._failed += 1
+        self._logger.bind(tag=TAG).warning(
+            f"{reason}，丢弃通知（设备 {item.device_id}）: {item.text}"
+        )
+
     @property
     def pending(self) -> int:
         return self._queue.qsize()
 
+    @property
+    def failed(self) -> int:
+        """启动以来没能送达的条数（过期/重试耗尽/发送失败），给 /api/sessions 排障用。"""
+        return self._failed
+
+    def pending_for(self, device_id: Optional[str]) -> int:
+        """某台设备在队里还有几条（断链判断只看本设备的，别被别的设备拖住）。"""
+        if not device_id:
+            return 0
+        return sum(
+            1
+            for queued in tuple(getattr(self._queue, "_queue", ()))
+            if queued.device_id == device_id
+        )
+
     async def _run(self) -> None:
         while True:
             item = await self._queue.get()
+            self._inflight = item
             try:
                 await self._handle(item)
             except asyncio.CancelledError:
@@ -129,32 +227,52 @@ class NotifyHub:
                     f"推送失败（设备 {item.device_id}）: {exc}"
                 )
             finally:
+                self._inflight = None
                 self._queue.task_done()
 
     async def _handle(self, item: NotifyItem) -> None:
+        if item.expired():
+            self._drop(item, f"排队超过 {ITEM_TTL_SECONDS // 60} 分钟已过期")
+            return
+
         conn = registry.get(item.device_id)
         if conn is None:
-            self._logger.bind(tag=TAG).warning(
-                f"设备 {item.device_id} 不在线，丢弃通知: {item.text}"
-            )
+            if item.attempts < MAX_ATTEMPTS:
+                self._requeue_later(item, "设备不在线")
+            else:
+                self._drop(item, f"设备离线且已重试 {MAX_ATTEMPTS} 次")
             return
 
         if item.kind == "silent":
             await self._alert(conn, item)
             return
 
-        if not await self._wait_idle(conn, item):
+        if not await self._wait_idle(item):
+            if item.attempts < MAX_ATTEMPTS:
+                self._requeue_later(item, "设备一直忙或排队期间断开")
+            else:
+                self._drop(item, f"设备持续忙/断开且已重试 {MAX_ATTEMPTS} 次")
             return
-        await self._speak(conn, item)
 
-    async def _wait_idle(self, conn, item: NotifyItem) -> bool:
+        conn = registry.get(item.device_id)
+        if conn is None:
+            self._drop(item, "准备发送时设备已断开")
+            return
+
+        if not await self._speak(conn, item):
+            if item.attempts < MAX_ATTEMPTS:
+                self._requeue_later(item, "发送失败")
+            else:
+                self._drop(item, "发送失败且已重试 {0} 次".format(MAX_ATTEMPTS))
+
+    async def _wait_idle(self, item: NotifyItem) -> bool:
         deadline = time.monotonic() + IDLE_WAIT_SECONDS
         announced = False
         while time.monotonic() < deadline:
-            if registry.get(item.device_id) is not conn:
-                self._logger.bind(tag=TAG).warning(
-                    f"设备 {item.device_id} 在排队期间断开，丢弃通知"
-                )
+            conn = registry.get(item.device_id)
+            if conn is None:
+                # 单次会话模式下板子每轮之后都断链，等待窗口里断开是常态：
+                # 返回 False 让调用方把条目重排，而不是当作“设备忙”丢提醒。
                 return False
             if is_idle(conn):
                 return True
@@ -165,52 +283,93 @@ class NotifyHub:
                 )
             await asyncio.sleep(IDLE_POLL_SECONDS)
         self._logger.bind(tag=TAG).warning(
-            f"设备 {item.device_id} 忙了 {IDLE_WAIT_SECONDS} 秒仍未空闲，丢弃通知: {item.text}"
+            f"设备 {item.device_id} 忙了 {IDLE_WAIT_SECONDS} 秒仍未空闲"
         )
         return False
 
-    async def _speak(self, conn, item: NotifyItem) -> None:
-        # New turn identity: the previous one may still be referenced by a dying TTS
-        # worker, and reusing it makes the worker drop this sentence's audio.
-        conn.sentence_id = str(uuid.uuid4().hex)
-        conn.client_abort = False
+    async def _speak(self, conn, item: NotifyItem) -> bool:
+        # 威胁模型是“用户随口一句话把提醒打断并吞掉剩下半句”：上游的打断条件是
+        # client_is_speaking 且 listen_mode != manual，所以说话期间切 manual，
+        # 说完在 finally 里恢复（计划 S3 规则 4）。
+        prev_mode = getattr(conn, "client_listen_mode", "auto")
+        conn.client_listen_mode = "manual"
+        try:
+            # New turn identity: the previous one may still be referenced by a dying TTS
+            # worker, and reusing it makes the worker drop this sentence's audio.
+            conn.sentence_id = str(uuid.uuid4().hex)
+            conn.client_abort = False
 
-        await conn.websocket.send(
-            json.dumps(
-                {
-                    "type": "llm",
-                    "emotion": item.emotion,
-                    "session_id": conn.session_id,
-                }
+            await conn.websocket.send(
+                json.dumps(
+                    {
+                        "type": "llm",
+                        "emotion": item.emotion,
+                        "session_id": conn.session_id,
+                    }
+                )
             )
-        )
-        self._logger.bind(tag=TAG).info(
-            f"推送说话（{item.source or 'api'}）-> {item.emotion}: {item.text}"
-        )
-        conn.client_is_speaking = True
-        # 通知播完即断链：设备 tts stop 后停在 listening（麦克风开着挂 120 秒），
-        # 每推一条就留一个敞开的聆听态。置 close_after_chat 让 LAST 收尾时
-        # stop+close，设备回 standby 等下一次唤醒（断链自愈路径今早已实证）。
-        conn.close_after_chat = True
-        # An idle board is not in Speaking yet: the firmware enters it on `tts start`
-        # (application.cc), and drops audio that arrives in any other state. The normal
-        # conversation path sends this via send_stt_message, which a push never calls.
-        await send_tts_message(conn, "start")
+            self._logger.bind(tag=TAG).info(
+                f"推送说话（{item.source or 'api'}）-> {item.emotion}: {item.text}"
+            )
+            conn.client_is_speaking = True
+            # 通知播完即断链（默认）：设备 tts stop 后停在 listening（麦克风开着挂 120 秒），
+            # 每推一条就留一个敞开的聆听态。置 close_after_chat 让 LAST 收尾时
+            # stop+close，设备回 standby 等下一次唤醒。sendAudioHandle 的 LAST 收尾
+            # 会先看队列：后面还有排队的提醒就不停不断链，省掉 14 秒重连。
+            conn.close_after_chat = bool(item.close_after)
+            # An idle board is not in Speaking yet: the firmware enters it on `tts start`
+            # (application.cc), and drops audio that arrives in any other state. The normal
+            # conversation path sends this via send_stt_message, which a push never calls.
+            await send_tts_message(conn, "start")
 
-        # 固定话术命中缓存：直发预生成音频，跳过 EdgeTTS 现合成。
-        # LAST 走 sendAudioHandle 的收尾（tts stop + close_after_chat 断链）。
-        cached_audio = FIXED_NOTIFY_AUDIO.get(item.text)
-        if cached_audio:
-            self._logger.bind(tag=TAG).info(f"固定话术走本地缓存: {item.text}")
-            opus_packets = await audio_to_data(cached_audio, use_cache=True)
-            conn.dialogue.put(Message(role="assistant", content=item.text))
-            await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, item.text)
-            await sendAudioMessage(conn, SentenceType.LAST, [], None)
-            conn.client_is_speaking = False
-            return
+            # 固定话术命中缓存：直发预生成音频，跳过 EdgeTTS 现合成。
+            # 缓存 miss/文件损坏不是错误，只是慢一点——回落实时合成，别毒化连接。
+            cached_audio = FIXED_NOTIFY_AUDIO.get(item.text)
+            if cached_audio and await self._speak_cached(conn, item, cached_audio):
+                conn.client_is_speaking = False
+                return True
 
-        speak_txt(conn, item.text)
-        await self._wait_spoken(conn, item)
+            speak_txt(conn, item.text)
+            await self._wait_spoken(conn, item)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 失败要清理，不能把连接留在 Speaking
+            self._logger.bind(tag=TAG).error(
+                f"推送发送失败（设备 {item.device_id}）: {exc}；通知内容: {item.text}"
+            )
+            await self._cleanup_failed_speak(conn)
+            return False
+        finally:
+            conn.client_listen_mode = prev_mode
+
+    async def _speak_cached(self, conn, item: NotifyItem, path: str) -> bool:
+        try:
+            opus_packets = await audio_to_data(path, use_cache=True)
+        except Exception as exc:  # FileNotFoundError / 损坏的 wav 都走回落
+            self._logger.bind(tag=TAG).warning(
+                f"固定话术缓存不可用（{path}: {exc}），回落到实时合成: {item.text}"
+            )
+            return False
+        self._logger.bind(tag=TAG).info(f"固定话术走本地缓存: {item.text}")
+        conn.dialogue.put(Message(role="assistant", content=item.text))
+        await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, item.text)
+        await sendAudioMessage(conn, SentenceType.LAST, [], None)
+        return True
+
+    async def _cleanup_failed_speak(self, conn) -> None:
+        """异常路径：复位服务端状态，尽量让板子退出 Speaking，否则整条链被毒化。"""
+        conn.clearSpeakStatus()
+        conn.close_after_chat = False
+        try:
+            await send_tts_message(conn, "stop", None)
+        except Exception:  # noqa: BLE001 - 连接本身可能已经坏了
+            pass
+        # 板子只认断线自愈：卡在 Speaking 的板子等到 relay 踢醒重连才会恢复。
+        try:
+            await conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _wait_spoken(self, conn, item: NotifyItem) -> None:
         deadline = time.monotonic() + SPEAK_TIMEOUT_SECONDS

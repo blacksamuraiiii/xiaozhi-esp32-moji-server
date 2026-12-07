@@ -50,7 +50,18 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
     if not conn.calling and sentenceType == SentenceType.LAST:
         await send_tts_message(conn, "stop", None)
         if conn.close_after_chat:
-            await conn.close()
+            # 队列里还有排队的提醒时不断链：单次会话下断链后板子要 ~14 秒才重连，
+            # 第二条提醒会在这段窗口里丢掉。留着连接直接说下一条，说完再断。
+            from core.handle.notifyHandle import notify_hub
+
+            queued_for_me = notify_hub.pending_for(conn.device_id)
+            if queued_for_me > 0:
+                conn.logger.bind(tag=TAG).info(
+                    f"还有 {queued_for_me} 条排队通知，保持连接不断链"
+                )
+                conn.close_after_chat = False
+            else:
+                await conn.close()
 
 
 async def _wait_for_audio_completion(conn: "ConnectionHandler"):

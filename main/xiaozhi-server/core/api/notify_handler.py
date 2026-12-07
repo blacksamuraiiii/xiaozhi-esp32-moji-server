@@ -66,14 +66,24 @@ class NotifyHandler(BaseHandler):
             return self._error(400, f"text 超过 {MAX_TEXT_LENGTH} 字")
 
         emotion = payload.get("emotion", "neutral")
+        if not isinstance(emotion, str):
+            return self._error(400, "emotion 必须是字符串")
         if emotion not in KNOWN_EMOTIONS:
             return self._error(400, f"未知表情 {emotion!r}")
 
         kind = payload.get("kind", "speak")
+        if not isinstance(kind, str):
+            return self._error(400, "kind 必须是字符串")
         if kind not in KINDS:
             return self._error(400, f"kind 只能是 {sorted(KINDS)}")
 
+        close_after = payload.get("close_after", True)
+        if not isinstance(close_after, bool):
+            return self._error(400, "close_after 必须是布尔值")
+
         device_id = payload.get("device_id")
+        if device_id is not None and not isinstance(device_id, str):
+            return self._error(400, "device_id 必须是字符串")
         online = registry.ids()
         if not device_id:
             if len(online) == 1:
@@ -92,6 +102,7 @@ class NotifyHandler(BaseHandler):
                 emotion=emotion,
                 kind=kind,
                 source=str(payload.get("source") or ""),
+                close_after=close_after,
             )
         )
         self.logger.bind(tag=TAG).info(
@@ -119,7 +130,8 @@ class NotifyHandler(BaseHandler):
             return self._error(401, "X-Notify-Key 无效")
         return web.Response(
             text=json.dumps(
-                {"ok": True, "devices": registry.snapshot(), "pending": notify_hub.pending},
+                {"ok": True, "devices": registry.snapshot(), "pending": notify_hub.pending,
+                 "failed": notify_hub.failed},
                 ensure_ascii=False,
             ),
             content_type="application/json",

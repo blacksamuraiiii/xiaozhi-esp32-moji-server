@@ -59,8 +59,21 @@ async def main():
         # 验证secret，无效则生成随机密钥
         if not auth_key or len(auth_key) == 0 or "你" in auth_key:
             auth_key = str(uuid.uuid4().hex)
-    
+            # 随机 key 每次重启都换，hook 一律 401，排障时只能靠猜：大声说出来。
+            logger.bind(tag=TAG).error(
+                "server.auth_key 未固定，已随机生成——重启后会变，"
+                "Hermes hook 将全部 401。请把 auth_key 写死进 data/.config.yaml。"
+            )
+
     config["server"]["auth_key"] = auth_key
+
+    if not config["server"].get("auth", {}).get("enabled", False):
+        # 无鉴权时，局域网里任何 WS 连接都能用任意 device-id 注册并抢走推送。
+        logger.bind(tag=TAG).warning(
+            "websocket 鉴权未开启（server.auth.enabled=false）："
+            "任何能连上端口的程序都可以冒用 device-id 截走提醒。"
+            "请开启鉴权并用 allowed_devices 限定设备。"
+        )
 
     # 添加 stdin 监控任务
     stdin_task = asyncio.create_task(monitor_stdin())
