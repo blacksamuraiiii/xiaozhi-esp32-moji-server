@@ -341,6 +341,11 @@ async def send_stt_message(conn: "ConnectionHandler", text):
     await conn.websocket.send(
         json.dumps({"type": "stt", "text": stt_text, "session_id": conn.session_id})
     )
+    # 思考脸：识别文本已上屏、LLM 开始生成，推 thinking 表情；回复自带的
+    # 情绪脸（llm emotion 先于 tts sentence_start 到达）会接管说话期。
+    await conn.websocket.send(
+        json.dumps({"type": "llm", "emotion": "thinking", "session_id": conn.session_id})
+    )
     await send_tts_message(conn, "start")
     # 发送start消息后客户端状态会处于说话中状态，同步服务端状态
     conn.client_is_speaking = True
