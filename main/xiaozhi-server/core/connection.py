@@ -1067,6 +1067,10 @@ class ConnectionHandler:
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
 
+        # 单次会话模式：本轮回复播完即断链（LAST 收尾 stop+close），设备回
+        # standby，下一次交互重新唤醒。唤醒应答不走 chat，不受影响。
+        self.close_after_chat = True
+
         # 为最顶层时新建会话ID和发送FIRST请求
         if depth == 0:
             current_sentence_id = str(uuid.uuid4().hex)
