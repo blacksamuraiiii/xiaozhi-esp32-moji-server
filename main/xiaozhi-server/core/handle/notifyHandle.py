@@ -49,13 +49,13 @@ FIXED_NOTIFY_AUDIO = {
     "Hermes 需要你授权": "config/assets/hook_notify_approval.wav",
     "Hermes 需要你做出选择": "config/assets/hook_notify_clarify.wav",
     # DSH（Windows 侧 agent/DSH 插件）的三句；文本必须与插件 texts.* 逐字一致。
-    "DSH 任务已完成": "config/assets/dsh_notify_done.wav",
-    "DSH 需要你授权": "config/assets/dsh_notify_approval.wav",
-    "DSH 需要你做出选择": "config/assets/dsh_notify_clarify.wav",
+    "DSH任务已完成": "config/assets/dsh_notify_done.wav",
+    "DSH需要你授权": "config/assets/dsh_notify_approval.wav",
+    "DSH需要你做出选择": "config/assets/dsh_notify_clarify.wav",
     # WorkBuddy（Windows 侧 agent/WorkBuddy 插件）的三句；文本必须与 notify.mjs 的 EVENTS.*.text 逐字一致。
-    "WorkBuddy 任务已完成": "config/assets/workbuddy_notify_done.wav",
-    "WorkBuddy 需要你授权": "config/assets/workbuddy_notify_approval.wav",
-    "WorkBuddy 需要你做出选择": "config/assets/workbuddy_notify_clarify.wav",
+    "WorkBuddy任务已完成": "config/assets/workbuddy_notify_done.wav",
+    "WorkBuddy需要你授权": "config/assets/workbuddy_notify_approval.wav",
+    "WorkBuddy需要你做出选择": "config/assets/workbuddy_notify_clarify.wav",
 }
 
 QUEUE_DEPTH = 64
