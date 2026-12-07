@@ -91,7 +91,7 @@ class NotifyHub:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
             self._logger.bind(tag=TAG).warning(
-                "通知队列已满，丢弃最旧的一条（设备 %s）", item.device_id
+                f"通知队列已满，丢弃最旧的一条（设备 {item.device_id}）"
             )
             try:
                 self._queue.get_nowait()
@@ -114,7 +114,7 @@ class NotifyHub:
                 raise
             except Exception as exc:  # noqa: BLE001 - one bad push must not kill the worker
                 self._logger.bind(tag=TAG).error(
-                    "推送失败（设备 %s）: %s", item.device_id, exc
+                    f"推送失败（设备 {item.device_id}）: {exc}"
                 )
             finally:
                 self._queue.task_done()
@@ -123,7 +123,7 @@ class NotifyHub:
         conn = registry.get(item.device_id)
         if conn is None:
             self._logger.bind(tag=TAG).warning(
-                "设备 %s 不在线，丢弃通知: %s", item.device_id, item.text
+                f"设备 {item.device_id} 不在线，丢弃通知: {item.text}"
             )
             return
 
@@ -141,7 +141,7 @@ class NotifyHub:
         while time.monotonic() < deadline:
             if registry.get(item.device_id) is not conn:
                 self._logger.bind(tag=TAG).warning(
-                    "设备 %s 在排队期间断开，丢弃通知", item.device_id
+                    f"设备 {item.device_id} 在排队期间断开，丢弃通知"
                 )
                 return False
             if is_idle(conn):
@@ -149,13 +149,11 @@ class NotifyHub:
             if not announced:
                 announced = True
                 self._logger.bind(tag=TAG).info(
-                    "设备 %s 正忙，通知排队等待（最多 %d 秒）", item.device_id,
-                    IDLE_WAIT_SECONDS,
+                    f"设备 {item.device_id} 正忙，通知排队等待（最多 {IDLE_WAIT_SECONDS} 秒）"
                 )
             await asyncio.sleep(IDLE_POLL_SECONDS)
         self._logger.bind(tag=TAG).warning(
-            "设备 %s 忙了 %d 秒仍未空闲，丢弃通知: %s", item.device_id,
-            IDLE_WAIT_SECONDS, item.text,
+            f"设备 {item.device_id} 忙了 {IDLE_WAIT_SECONDS} 秒仍未空闲，丢弃通知: {item.text}"
         )
         return False
 
@@ -175,7 +173,7 @@ class NotifyHub:
             )
         )
         self._logger.bind(tag=TAG).info(
-            "推送说话（%s）-> %s: %s", item.source or "api", item.emotion, item.text
+            f"推送说话（{item.source or 'api'}）-> {item.emotion}: {item.text}"
         )
         conn.client_is_speaking = True
         # An idle board is not in Speaking yet: the firmware enters it on `tts start`
@@ -192,7 +190,7 @@ class NotifyHub:
                 return
             await asyncio.sleep(IDLE_POLL_SECONDS)
         self._logger.bind(tag=TAG).warning(
-            "设备 %s 说话超时，强制复位说话状态", item.device_id
+            f"设备 {item.device_id} 说话超时，强制复位说话状态"
         )
         conn.clearSpeakStatus()
 
@@ -209,7 +207,7 @@ class NotifyHub:
             )
         )
         self._logger.bind(tag=TAG).info(
-            "推送无声提醒（%s）-> %s: %s", item.source or "api", item.emotion, item.text
+            f"推送无声提醒（{item.source or 'api'}）-> {item.emotion}: {item.text}"
         )
 
 

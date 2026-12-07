@@ -95,12 +95,7 @@ class NotifyHandler(BaseHandler):
             )
         )
         self.logger.bind(tag=TAG).info(
-            "收到推送（%s）设备=%s 类型=%s 表情=%s: %s",
-            payload.get("source") or "api",
-            device_id,
-            kind,
-            emotion,
-            text,
+            f"收到推送（{payload.get('source') or 'api'}）设备={device_id} 类型={kind} 表情={emotion}: {text}"
         )
         return web.Response(
             text=json.dumps(
