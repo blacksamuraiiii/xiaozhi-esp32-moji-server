@@ -28,8 +28,20 @@ from config.logger import setup_logging
 from core.device_registry import registry
 from core.handle.intentHandler import speak_txt
 from core.handle.sendAudioHandle import send_tts_message
+from core.handle.sendAudioHandle import sendAudioMessage
+from core.utils.dialogue import Message
+from core.utils.util import audio_to_data
+from core.providers.tts.dto.dto import SentenceType
 
 TAG = __name__
+
+# 固定话术的本地缓存音频：hook 推送是高频固定文本，预生成 wav 免去每次 EdgeTTS
+# 现合成（零延迟、零外呼）。键必须与 hook-notify.sh 发送的 text 完全一致。
+FIXED_NOTIFY_AUDIO = {
+    "Hermes 任务已完成": "config/assets/hook_notify_done.wav",
+    "Hermes 需要你授权": "config/assets/hook_notify_approval.wav",
+    "Hermes 需要你做出选择": "config/assets/hook_notify_clarify.wav",
+}
 
 QUEUE_DEPTH = 64
 IDLE_WAIT_SECONDS = 120
@@ -180,6 +192,20 @@ class NotifyHub:
         # (application.cc), and drops audio that arrives in any other state. The normal
         # conversation path sends this via send_stt_message, which a push never calls.
         await send_tts_message(conn, "start")
+
+        # 固定话术命中缓存：直发预生成音频，跳过 EdgeTTS 现合成。
+        # 收尾序列复刻 TTS worker：LAST 帧 → tts stop → 说话态复位。
+        cached_audio = FIXED_NOTIFY_AUDIO.get(item.text)
+        if cached_audio:
+            self._logger.bind(tag=TAG).info(f"固定话术走本地缓存: {item.text}")
+            opus_packets = await audio_to_data(cached_audio, use_cache=True)
+            conn.dialogue.put(Message(role="assistant", content=item.text))
+            await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, item.text)
+            await sendAudioMessage(conn, SentenceType.LAST, [], None)
+            await send_tts_message(conn, "stop", None)
+            conn.client_is_speaking = False
+            return
+
         speak_txt(conn, item.text)
         await self._wait_spoken(conn, item)
 
