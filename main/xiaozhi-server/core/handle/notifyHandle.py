@@ -52,6 +52,10 @@ FIXED_NOTIFY_AUDIO = {
     "DSH 任务已完成": "config/assets/dsh_notify_done.wav",
     "DSH 需要你授权": "config/assets/dsh_notify_approval.wav",
     "DSH 需要你做出选择": "config/assets/dsh_notify_clarify.wav",
+    # WorkBuddy（Windows 侧 agent/WorkBuddy 插件）的三句；文本必须与 notify.mjs 的 EVENTS.*.text 逐字一致。
+    "WorkBuddy 任务已完成": "config/assets/workbuddy_notify_done.wav",
+    "WorkBuddy 需要你授权": "config/assets/workbuddy_notify_approval.wav",
+    "WorkBuddy 需要你做出选择": "config/assets/workbuddy_notify_clarify.wav",
 }
 
 QUEUE_DEPTH = 64
@@ -136,6 +140,9 @@ class NotifyHub:
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_DEPTH)
         self._worker: Optional[asyncio.Task] = None
         self._inflight: Optional[NotifyItem] = None
+        # 正在等板子空闲的条目。它已出队（不在 _queue 里），但下一条要说的话就是它——
+        # 对话收尾判断“后面还有没有要说的”必须把它算上，否则会提前断链把它赶去重连。
+        self._waiting: Optional[NotifyItem] = None
         self._failed = 0
         self._logger = setup_logging()
 
@@ -214,6 +221,18 @@ class NotifyHub:
             if queued.device_id == device_id
         )
 
+    def will_speak_for(self, device_id: Optional[str]) -> int:
+        """本设备“接下来还要说几条”：排队数 + 正在等它空闲的那一条。
+
+        收尾断链要用这个而不是 pending：忙时通知已出队、正在 _wait_idle 里等，
+        pending 为 0 会骗得对话结束时立刻断链。
+        """
+        count = self.pending_for(device_id)
+        if (self._waiting is not None and device_id
+                and self._waiting.device_id == device_id):
+            count += 1
+        return count
+
     async def _run(self) -> None:
         while True:
             item = await self._queue.get()
@@ -263,9 +282,16 @@ class NotifyHub:
             if item.attempts < MAX_ATTEMPTS:
                 self._requeue_later(item, "发送失败")
             else:
-                self._drop(item, "发送失败且已重试 {0} 次".format(MAX_ATTEMPTS))
+                self._drop(item, f"发送失败且已重试 {MAX_ATTEMPTS} 次")
 
     async def _wait_idle(self, item: NotifyItem) -> bool:
+        self._waiting = item
+        try:
+            return await self._wait_idle_loop(item)
+        finally:
+            self._waiting = None
+
+    async def _wait_idle_loop(self, item: NotifyItem) -> bool:
         deadline = time.monotonic() + IDLE_WAIT_SECONDS
         announced = False
         while time.monotonic() < deadline:
