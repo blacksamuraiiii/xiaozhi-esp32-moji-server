@@ -306,7 +306,8 @@ def _audio_to_data_stream_inner(
 
 
 async def audio_to_data(
-    audio_file_path: str, is_opus: bool = True, use_cache: bool = True
+    audio_file_path: str, is_opus: bool = True, use_cache: bool = True,
+    sample_rate: int = 16000,
 ) -> list[bytes]:
     """
     将音频文件转换为Opus/PCM编码的帧列表
@@ -314,16 +315,18 @@ async def audio_to_data(
         audio_file_path: 音频文件路径
         is_opus: 是否进行Opus编码
         use_cache: 是否使用缓存
+        sample_rate: 编码采样率。必须与连接 hello 的输出采样率一致（本机板子是
+            24000）；固定 16k 会让设备按 24k 解码，听感发颤/走音。
     """
     from core.utils.cache.manager import cache_manager
     from core.utils.cache.config import CacheType
 
-    # 缓存键含 mtime：文件被原地覆写时旧缓存自动失效（如唤醒词回复重新 TTS），避免播到过期音频
+    # 缓存键含 mtime 与采样率：文件被原地覆写或换采样率时旧缓存自动失效
     try:
         mtime = os.path.getmtime(audio_file_path)
-        cache_key = f"{audio_file_path}:{mtime}:{is_opus}"
+        cache_key = f"{audio_file_path}:{mtime}:{is_opus}:{sample_rate}"
     except OSError:
-        cache_key = f"{audio_file_path}:{is_opus}"
+        cache_key = f"{audio_file_path}:{is_opus}:{sample_rate}"
 
     # 尝试从缓存获取结果
     if use_cache:
@@ -342,18 +345,28 @@ async def audio_to_data(
                 audio_file_path, format=file_type, parameters=["-nostdin"]
             )
 
-        # 转换为单声道/16kHz采样率/16位小端编码（确保与编码器匹配）
-        audio = audio.set_channels(1).set_frame_rate(16000).set_sample_width(2)
+        # 转换为单声道/目标采样率/16位小端编码（与设备解码采样率一致）
+        audio = audio.set_channels(1).set_frame_rate(sample_rate).set_sample_width(2)
 
         # 获取原始PCM数据（16位小端）
         raw_data = audio.raw_data
 
         # 初始化Opus编码器
-        encoder = opuslib_next.Encoder(16000, 1, opuslib_next.APPLICATION_AUDIO)
+        encoder = opuslib_next.Encoder(sample_rate, 1, opuslib_next.APPLICATION_AUDIO)
+        # 与实时 TTS 的 OpusEncoderUtils 逐项一致（bitrate 24k、complexity 10、语音信号）：
+        # 缓存话术与实时合成走同一套参数，听感才不会一个正常一个发颤。
+        try:
+            from opuslib_next import constants as opus_constants
+
+            encoder.bitrate = 24000
+            encoder.complexity = 10
+            encoder.signal = opus_constants.SIGNAL_VOICE
+        except Exception:
+            pass  # 老版本 opuslib 没有这些属性时退回默认参数
 
         # 编码参数
         frame_duration = 60  # 60ms per frame
-        frame_size = int(16000 * frame_duration / 1000)  # 960 samples/frame
+        frame_size = int(sample_rate * frame_duration / 1000)  # 960 @16k, 1440 @24k
 
         datas = []
         # 按帧处理所有音频数据（包括最后一帧可能补零）

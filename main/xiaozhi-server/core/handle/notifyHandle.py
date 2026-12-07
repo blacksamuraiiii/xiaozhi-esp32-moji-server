@@ -376,7 +376,11 @@ class NotifyHub:
 
     async def _speak_cached(self, conn, item: NotifyItem, path: str) -> bool:
         try:
-            opus_packets = await audio_to_data(path, use_cache=True)
+            opus_packets = await audio_to_data(
+                path,
+                use_cache=True,
+                sample_rate=getattr(conn, "sample_rate", 24000),
+            )
         except Exception as exc:  # FileNotFoundError / 损坏的 wav 都走回落
             self._logger.bind(tag=TAG).warning(
                 f"固定话术缓存不可用（{path}: {exc}），回落到实时合成: {item.text}"
