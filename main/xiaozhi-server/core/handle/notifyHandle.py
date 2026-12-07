@@ -59,13 +59,14 @@ FIXED_NOTIFY_AUDIO = {
 }
 
 QUEUE_DEPTH = 64
-IDLE_WAIT_SECONDS = 120
+# 提醒讲究实时性：过期不如不发。忙时最多等 60 秒；离线只重试 2 次（每次 5 秒）；
+# 排队超过 2 分钟一律丢弃，丢弃计入 failed 并写日志。
+IDLE_WAIT_SECONDS = 60
 SPEAK_TIMEOUT_SECONDS = 120
 IDLE_POLL_SECONDS = 0.2
-OFFLINE_RETRY_DELAY = 6.0
-MAX_ATTEMPTS = 4
-# 排队过期：板子长时间连不上时，过时的提醒不再说（计划 P2.5，默认 30 分钟）。
-ITEM_TTL_SECONDS = 1800
+OFFLINE_RETRY_DELAY = 5.0
+MAX_ATTEMPTS = 2
+ITEM_TTL_SECONDS = 120
 
 # Names the firmware's emoji collection carries (28): the 16 EMOJI_MAP values plus the
 # status faces. An unknown name makes the board keep the previous face without a word of
