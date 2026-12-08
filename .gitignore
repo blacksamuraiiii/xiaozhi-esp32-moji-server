@@ -200,3 +200,7 @@ sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
 
 # 本地 Windows 起停入口（瘦封装，真源在项目根 tools/moji-hub.ps1）
 main/xiaozhi-server/tools/
+
+# Runtime-generated audio cache: missing files fall back to live TTS, never commit.
+main/xiaozhi-server/config/assets/*_notify_*.wav
+main/xiaozhi-server/config/assets/wakeup_words/
