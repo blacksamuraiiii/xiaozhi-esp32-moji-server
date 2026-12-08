@@ -11,8 +11,6 @@ from core.providers.asr.base import ASRProviderBase
 import numpy as np
 import sherpa_onnx
 
-from modelscope.hub.file_download import model_file_download
-
 TAG = __name__
 logger = setup_logging()
 
@@ -57,6 +55,10 @@ class ASRProvider(ASRProviderBase):
             for file_name, file_path in model_files.items():
                 if not os.path.isfile(file_path):
                     logger.bind(tag=TAG).info(f"正在下载模型文件: {file_name}")
+                    # 懒加载：modelscope 会连坐引入 torch/CUDA 库（实测 +356 MB RSS），
+                    # 只在真的缺模型需要下载时才导入。
+                    from modelscope.hub.file_download import model_file_download
+
                     model_file_download(
                         model_id="pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue",
                         file_path=file_name,

@@ -197,3 +197,6 @@ uploadfile
 main/digital-human/wakeword_runtime/models
 main/digital-human/wakeword_runtime/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01
 sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
+
+# 本地 Windows 起停入口（瘦封装，真源在项目根 tools/moji-hub.ps1）
+main/xiaozhi-server/tools/
