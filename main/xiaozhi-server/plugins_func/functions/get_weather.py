@@ -112,8 +112,15 @@ WEATHER_CODE_MAP = {
 }
 
 
-async def fetch_city_info(location, api_key, api_host):
-    url = f"https://{api_host}/geo/v2/city/lookup"
+async def fetch_city_info(location, api_key, api_host, geo_host="geoapi.qweather.com"):
+    # GeoAPI 与天气 API 是不同 host，且路径不同：
+    #   公共域名 geoapi.qweather.com        -> /v2/city/lookup
+    #   专属 host xxx.re.qweatherapi.com    -> /geo/v2/city/lookup
+    # 和风 devapi 只服务 /v7，城市查询必须走 geoapi。
+    if geo_host == "geoapi.qweather.com":
+        url = f"https://{geo_host}/v2/city/lookup"
+    else:
+        url = f"https://{geo_host}/geo/v2/city/lookup"
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
         response = await client.get(
             url,
@@ -286,7 +293,9 @@ async def get_weather(conn: "ConnectionHandler", location: str = None, lang: str
         return ActionResponse(Action.REQLLM, cached_weather_report, None)
 
     # 缓存未命中，获取实时天气数据
-    city_info = await fetch_city_info(location, api_key, api_host)
+    city_info = await fetch_city_info(
+        location, api_key, api_host, weather_config.get("geo_host", "geoapi.qweather.com")
+    )
     if not city_info:
         return ActionResponse(
             Action.REQLLM,
