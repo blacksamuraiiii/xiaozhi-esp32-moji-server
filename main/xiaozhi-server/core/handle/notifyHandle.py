@@ -221,6 +221,12 @@ def _concat_wavs(first, second, out_path):
     return result.returncode == 0 and os.path.isfile(out_path)
 
 
+def _looks_like_combo(text):
+    """文本里出现已配置的 agent 名或动作句 → 本应是拼接话术，便于失配时告警。"""
+    agents, actions = _notify_combo_config()
+    return any(name in text for name in agents) or any(action in text for action in actions)
+
+
 def _combo_audio_for(text):
     """组合音频路径：缓存命中直接返回，未命中先拼再返回；失败返回 None。"""
     pair = _resolve_combo(text)
@@ -534,6 +540,12 @@ class NotifyHub:
             cached_audio = await asyncio.to_thread(_combo_audio_for, item.text)
             if not cached_audio:
                 cached_audio = _fixed_notify_audio().get(item.text)
+            if not cached_audio and _looks_like_combo(item.text):
+                # hook 改了文案、或面板改了 agent/动作表 → 静默回落实时 TTS。
+                # 打一条 WARN 带原文，方便对照 hook 文本排查失配。
+                self._logger.bind(tag=TAG).warning(
+                    f"通知文本未命中固定话术（组合与整句都未命中），回落实时 TTS：{item.text!r}"
+                )
             if cached_audio and await self._speak_cached(conn, item, cached_audio):
                 conn.client_is_speaking = False
                 return True

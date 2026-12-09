@@ -205,7 +205,6 @@ main/xiaozhi-server/tools/
 main/xiaozhi-server/config/assets/*_notify_*.wav
 main/xiaozhi-server/config/assets/wakeup_words/
 
-# 通知拼接音频由 tools/gen-notify-audio.py 生成，组合缓存运行时产出，不入库
-main/xiaozhi-server/config/assets/name_*.wav
-main/xiaozhi-server/config/assets/action_*.wav
+# 通知拼接音频（name_*.wav / action_*.wav）入库：开箱即用，由 tools/gen-notify-audio.py
+# 按 zh-CN-XiaoxiaoNeural 生成；换音色请重跑脚本。组合缓存运行时产出，不入库。
 main/xiaozhi-server/config/assets/combo_*.wav
