@@ -191,6 +191,25 @@ async def refresh_wakeup_reply_cache(conn):
             _wakeup_reply_lock.release()
 
 
+# create_task 的强引用池：事件循环对任务只持弱引用，不留引用的话任务可能在完成前
+# 被 GC（唤醒回复收尾、MCP 预发、缓存刷新都会静默中断，症状是提醒/回复莫名丢失）。
+_BACKGROUND_TASKS: set = set()
+
+
+def _spawn(coro, name=None) -> asyncio.Task:
+    """create_task + 强引用 + 异常落日志。"""
+    task = asyncio.create_task(coro, name=name)
+    _BACKGROUND_TASKS.add(task)
+
+    def _reap(t: asyncio.Task) -> None:
+        _BACKGROUND_TASKS.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            _wakeup_logger.bind(tag=TAG).error(f"{t.get_name()} 异常: {t.exception()}")
+
+    task.add_done_callback(_reap)
+    return task
+
+
 async def _play_wakeup_reply(conn, file_path, text):
     """播一段唤醒回复音频（预设与随机共用）：置 just_woken_up、发 tts start、发音频帧。"""
     conn.just_woken_up = True
@@ -203,7 +222,7 @@ async def _play_wakeup_reply(conn, file_path, text):
     conn.dialogue.put(Message(role="assistant", content=text))
     conn.logger.bind(tag=TAG).info(f"播放唤醒词回复: {text}")
     await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, text)
-    asyncio.create_task(_finish_wakeup_reply(conn))
+    _spawn(_finish_wakeup_reply(conn), "wakeup-reply-finish")
 
 
 async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
@@ -229,9 +248,9 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
 
     # The device waits for the server hello before processing MCP messages.
     if features and features.get("mcp"):
-        asyncio.create_task(send_mcp_initialize_message(conn))
+        _spawn(send_mcp_initialize_message(conn), "mcp-initialize")
         # 并发预发 tools/list，让帧排在 audio 流之前到达 client
-        asyncio.create_task(send_mcp_tools_list_request(conn))
+        _spawn(send_mcp_tools_list_request(conn), "mcp-tools-list")
 
 
 async def checkWakeupWords(conn: "ConnectionHandler", text):
@@ -274,7 +293,7 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
             await _play_wakeup_reply(conn, file_path, text)
             return True
         if not _wakeup_reply_lock.locked():
-            asyncio.create_task(refresh_wakeup_reply_cache(conn))
+            _spawn(refresh_wakeup_reply_cache(conn), "wakeup-reply-cache")
 
     # 老行为：随机缓存回复（wakeup_replies 未配置时保持与现在一致）
     response = wakeup_words_config.get_wakeup_response(voice)
@@ -291,7 +310,7 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
     # 检查是否需要更新唤醒词回复
     if time.time() - response.get("time", 0) > WAKEUP_CONFIG["refresh_time"]:
         if not _wakeup_response_lock.locked():
-            asyncio.create_task(wakeupWordsResponse(conn))
+            _spawn(wakeupWordsResponse(conn), "wakeup-response-refresh")
     return True
 
 

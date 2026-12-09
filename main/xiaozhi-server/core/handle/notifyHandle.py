@@ -283,6 +283,8 @@ class NotifyHub:
         # 对话收尾判断“后面还有没有要说的”必须把它算上，否则会提前断链把它赶去重连。
         self._waiting: Optional[NotifyItem] = None
         self._failed = 0
+        # 重试任务只靠事件循环的弱引用会被 GC 掉，这里自己留强引用（S3）。
+        self._retry_tasks: set = set()
         self._logger = setup_logging()
 
     def start(self) -> None:
@@ -323,6 +325,18 @@ class NotifyHub:
             self._queue.put_nowait(item)
         return True
 
+    def _spawn_retry(self, coro, name: str) -> None:
+        """create_task 的强引用版：不留引用时任务可能在完成前被 GC，提醒静默丢失。"""
+        task = asyncio.create_task(coro, name=name)
+        self._retry_tasks.add(task)
+
+        def _reap(t: asyncio.Task) -> None:
+            self._retry_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                self._logger.bind(tag=TAG).error(f"通知重试任务异常: {t.exception()}")
+
+        task.add_done_callback(_reap)
+
     def _requeue_later(self, item: NotifyItem, reason: str) -> None:
         """把条目延后重排，不阻塞其它设备的通知。"""
         settings = _notify_settings()
@@ -336,7 +350,7 @@ class NotifyHub:
             await asyncio.sleep(settings["offline_retry_delay"])
             self.submit(item)
 
-        asyncio.create_task(_later(), name="notify-retry")
+        self._spawn_retry(_later(), "notify-retry")
 
     def _drop(self, item: NotifyItem, reason: str) -> None:
         self._failed += 1
