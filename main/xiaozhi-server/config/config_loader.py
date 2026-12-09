@@ -44,6 +44,13 @@ async def load_config():
     else:
         # 合并配置
         config = merge_configs(default_config, custom_config)
+    # 面板覆盖文件：tools/admin/ 只写 data/.config.admin.yaml（不直接改主配置，保注释）。
+    # 这里读完主配置后深合并覆盖同名键；文件不存在时行为与现在完全一致。
+    admin_override_path = get_project_dir() + "data/.config.admin.yaml"
+    if os.path.exists(admin_override_path):
+        admin_override = read_config(admin_override_path)
+        if isinstance(admin_override, dict):
+            config = merge_configs(config, admin_override)
     # 初始化目录
     ensure_directories(config)
 

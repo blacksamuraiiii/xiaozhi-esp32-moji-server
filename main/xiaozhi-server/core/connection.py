@@ -45,6 +45,7 @@ from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider, UNKNOWN_SPEAKER_NAME
 from core.utils.util import get_system_error_response
 from core.utils import textUtils
+from core.utils.health import report_llm_ok, report_llm_error
 
 
 TAG = __name__
@@ -1168,6 +1169,7 @@ class ConnectionHandler:
                 )
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM 处理出错 {query}: {e}")
+            report_llm_error(e)
             return None
 
         # 处理流式响应
@@ -1244,6 +1246,7 @@ class ConnectionHandler:
                         )
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
+            report_llm_error(e)
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
                     sentence_id=current_sentence_id,
@@ -1261,6 +1264,10 @@ class ConnectionHandler:
                     )
                 )
             return
+        else:
+            # 流式循环无异常走完（或被 client_abort 打断）：记 LLM 本次调用成功。
+            # 异常走上面的 except 并 return，不会进这里；循环内无 early return。
+            report_llm_ok()
         # 处理function call
         if tool_call_flag:
             bHasError = False

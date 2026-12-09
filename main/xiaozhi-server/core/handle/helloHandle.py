@@ -1,3 +1,4 @@
+import os
 import time
 import json
 import uuid
@@ -5,6 +6,7 @@ import random
 import asyncio
 from typing import TYPE_CHECKING
 from config.logger import setup_logging
+from core.utils.health import get_status
 
 if TYPE_CHECKING:
     from core.connection import ConnectionHandler
@@ -38,11 +40,170 @@ WAKEUP_CONFIG = {
     ],
 }
 
+# 唤醒回复预设（面板 wakeup_replies，四句健康感知文案）。
+# 语义（任务原文为准）：
+#   整个 wakeup_replies 键缺失 -> 走老行为（随机 9 句）；
+#   键存在但个别句缺失 -> 用下面 4 句默认补；
+#   enable=false -> 直接返回 False（唤醒词当作普通话语交给 LLM，不播回复）。
+WAKEUP_REPLY_DEFAULTS = {
+    "healthy": "我在",
+    "network_down": "网络已断开",
+    "llm_down": "LLM不可用",
+    "tts_down": "TTS不可用",
+}
+WAKEUP_REPLY_KEYS = ("healthy", "network_down", "llm_down", "tts_down")
+# 预设缓存音频：config/assets/wakeup_reply_<key>.wav（固定名）。
+# 元数据（文案、音色、生成时间）存在 data/.wakeup_replies.json，不复用
+# WakeupWordsConfig 的 data/.wakeup_words.yaml——那边的 get_wakeup_response
+# 要求文件 >=15KB，预设短句（“我在”约 0.3~0.7 秒）可能不到 15KB 会被误判失效。
+WAKEUP_REPLY_META_FILE = "data/.wakeup_replies.json"
+# 预设音频只要是个非空 wav 就算有效（短句也可能只有十几 KB），1KB 是底线。
+WAKEUP_REPLY_MIN_BYTES = 1024
+
 # 创建全局的唤醒词配置管理器
 wakeup_words_config = WakeupWordsConfig()
 
 # 用于防止并发调用wakeupWordsResponse的锁
 _wakeup_response_lock = asyncio.Lock()
+
+# 用于防止并发刷新预设缓存的锁（与随机回复的锁分开，互不阻塞）
+_wakeup_reply_lock = asyncio.Lock()
+
+
+def _wakeup_reply_file(key):
+    return os.path.join("config", "assets", f"wakeup_reply_{key}.wav")
+
+
+def _wakeup_replies_config(conn):
+    """读面板的 wakeup_replies 配置，返回 (replies_dict, enabled)。
+
+    replies_dict 为 None 表示配置里根本没有 wakeup_replies 键 -> 走老行为。
+    键存在时缺失的单句用默认补；enable 缺失默认 True。
+    """
+    replies = conn.config.get("wakeup_replies")
+    if replies is None:
+        return None, True
+    if not isinstance(replies, dict):
+        return None, True
+    merged = dict(WAKEUP_REPLY_DEFAULTS)
+    for key in WAKEUP_REPLY_KEYS:
+        value = replies.get(key)
+        if isinstance(value, str) and value.strip():
+            merged[key] = value
+    return merged, bool(replies.get("enable", True))
+
+
+def _load_reply_meta():
+    try:
+        with open(WAKEUP_REPLY_META_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_reply_meta(meta):
+    try:
+        os.makedirs(os.path.dirname(WAKEUP_REPLY_META_FILE), exist_ok=True)
+        with open(WAKEUP_REPLY_META_FILE, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        _wakeup_logger.bind(tag=TAG).warning(f"保存唤醒回复预设元数据失败: {e}")
+
+
+def _get_preset_reply(key, text, voice):
+    """取预设 key 的缓存音频。命中返回文件路径，否则返回 None。
+
+    命中条件：元数据里有登记、文件存在且 >1KB、登记的文案与当前配置一致、
+    登记的音色与当前一致。任一条件不满足都算过期（后台刷新，下次唤醒可用）。
+    """
+    meta = _load_reply_meta()
+    entry = meta.get(key)
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("text") != text or entry.get("voice") != voice:
+        return None
+    file_path = entry.get("file_path") or _wakeup_reply_file(key)
+    if not os.path.isfile(file_path):
+        return None
+    try:
+        if os.path.getsize(file_path) < WAKEUP_REPLY_MIN_BYTES:
+            return None
+    except OSError:
+        return None
+    return file_path
+
+
+async def refresh_wakeup_reply_cache(conn):
+    """后台生成/刷新 4 句预设的缓存音频（联网时）。
+
+    只生成缺失或过期的那几句（文案或音色变了算过期）；唤醒时只读缓存、不现调 TTS。
+    生成失败不抛异常（下次唤醒再试，本次走老随机回复）。
+    """
+    if not conn.tts:
+        return
+    replies, enabled = _wakeup_replies_config(conn)
+    if replies is None or not enabled:
+        return
+    if _wakeup_reply_lock.locked():
+        return
+    voice = getattr(conn.tts, "voice", "default") or "default"
+    await _wakeup_reply_lock.acquire()
+    try:
+        for key in WAKEUP_REPLY_KEYS:
+            text = replies[key]
+            if _get_preset_reply(key, text, voice):
+                continue
+            try:
+                tts_result = await asyncio.to_thread(conn.tts.to_tts, text)
+                if not tts_result:
+                    continue
+                if isinstance(tts_result, str):
+                    wav_bytes = await asyncio.to_thread(
+                        audio_file_to_wav_bytes, tts_result, conn.sample_rate
+                    )
+                else:
+                    wav_bytes = opus_datas_to_wav_bytes(
+                        tts_result, sample_rate=conn.sample_rate
+                    )
+                file_path = _wakeup_reply_file(key)
+                with open(file_path, "wb") as f:
+                    f.write(wav_bytes)
+                meta = _load_reply_meta()
+                meta[key] = {
+                    "text": text,
+                    "voice": voice,
+                    "file_path": file_path,
+                    "time": time.time(),
+                }
+                _save_reply_meta(meta)
+                # 覆写后立刻预编码，下次唤醒直接命中缓存，编码成本不占用唤醒响应路径
+                await audio_to_data(file_path, use_cache=True)
+                conn.logger.bind(tag=TAG).info(
+                    f"唤醒回复预设缓存已生成: {key}={text}"
+                )
+            except Exception as e:
+                conn.logger.bind(tag=TAG).warning(
+                    f"唤醒回复预设缓存生成失败 ({key}={text}): {e}"
+                )
+    finally:
+        if _wakeup_reply_lock.locked():
+            _wakeup_reply_lock.release()
+
+
+async def _play_wakeup_reply(conn, file_path, text):
+    """播一段唤醒回复音频（预设与随机共用）：置 just_woken_up、发 tts start、发音频帧。"""
+    conn.just_woken_up = True
+    await send_tts_message(conn, "start")
+    opus_packets = await audio_to_data(file_path, use_cache=True)
+    conn.client_abort = False
+    # 将唤醒词回复视为新会话，生成新的 sentence_id，确保流控器重置
+    conn.sentence_id = str(uuid.uuid4().hex)
+    # 补充对话
+    conn.dialogue.put(Message(role="assistant", content=text))
+    conn.logger.bind(tag=TAG).info(f"播放唤醒词回复: {text}")
+    await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, text)
+    asyncio.create_task(_finish_wakeup_reply(conn))
 
 
 async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
@@ -94,15 +255,28 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
     if filtered_text not in conn.config.get("wakeup_words"):
         return False
 
-    conn.just_woken_up = True
-    await send_tts_message(conn, "start")
-
     # 获取当前音色
     voice = getattr(conn.tts, "voice", "default")
     if not voice:
         voice = "default"
 
-    # 获取唤醒词回复配置
+    # 唤醒回复预设（面板 wakeup_replies）：键缺失走老行为；enable=false 不播回复
+    # （唤醒词当作普通话语交给 LLM）；enable=true 按健康状态选句，播对应的缓存音频。
+    # 缓存未命中时后台刷新、下次唤醒可用，本次走老随机回复（不断网时不现调 TTS）。
+    replies, enabled = _wakeup_replies_config(conn)
+    if replies is not None:
+        if not enabled:
+            return False
+        status = get_status()
+        text = replies[status]
+        file_path = _get_preset_reply(status, text, voice)
+        if file_path:
+            await _play_wakeup_reply(conn, file_path, text)
+            return True
+        if not _wakeup_reply_lock.locked():
+            asyncio.create_task(refresh_wakeup_reply_cache(conn))
+
+    # 老行为：随机缓存回复（wakeup_replies 未配置时保持与现在一致）
     response = wakeup_words_config.get_wakeup_response(voice)
     if not response or not response.get("file_path"):
         response = {
@@ -112,20 +286,7 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
             "text": "我在这里哦！",
         }
 
-    # 获取音频数据
-    opus_packets = await audio_to_data(response.get("file_path"), use_cache=True)
-    # 播放唤醒词回复
-    conn.client_abort = False
-
-    # 将唤醒词回复视为新会话，生成新的 sentence_id，确保流控器重置
-    conn.sentence_id = str(uuid.uuid4().hex)
-
-    # 补充对话
-    conn.dialogue.put(Message(role="assistant", content=response.get("text")))
-    conn.logger.bind(tag=TAG).info(f"播放唤醒词回复: {response.get('text')}")
-
-    await sendAudioMessage(conn, SentenceType.FIRST, opus_packets, response.get("text"))
-    asyncio.create_task(_finish_wakeup_reply(conn))
+    await _play_wakeup_reply(conn, response.get("file_path"), response.get("text"))
 
     # 检查是否需要更新唤醒词回复
     if time.time() - response.get("time", 0) > WAKEUP_CONFIG["refresh_time"]:

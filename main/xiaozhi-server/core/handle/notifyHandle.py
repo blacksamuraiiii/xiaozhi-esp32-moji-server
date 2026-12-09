@@ -68,6 +68,82 @@ OFFLINE_RETRY_DELAY = 5.0
 MAX_ATTEMPTS = 2
 ITEM_TTL_SECONDS = 120
 
+# 上面 6 个队列策略常量是默认值；面板（tools/admin/）把改动写进
+# data/.config.admin.yaml 的 notify_hub 一节，load_config 合并后进全局缓存，
+# 这里每次用时读缓存、没有配置就用默认值（向后兼容，手改 YAML 越界也回默认值）。
+
+
+def _as_int(value, default, minimum=None, maximum=None):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and number < minimum:
+        return default
+    if maximum is not None and number > maximum:
+        return default
+    return number
+
+
+def _as_float(value, default, minimum=None):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and number < minimum:
+        return default
+    return number
+
+
+def _notify_hub_config():
+    """读全局配置里的 notify_hub 一节。读不到（配置未加载、YAML 出错）返回空 dict。"""
+    try:
+        from core.utils.cache.manager import cache_manager, CacheType
+
+        cfg = cache_manager.get(CacheType.CONFIG, "main_config") or {}
+        hub = cfg.get("notify_hub", {}) or {}
+        return hub if isinstance(hub, dict) else {}
+    except Exception:
+        return {}
+
+
+def _notify_settings():
+    """队列策略：优先用面板配置，没有就用模块默认值。"""
+    hub = _notify_hub_config()
+    return {
+        "queue_depth": _as_int(hub.get("queue_depth"), QUEUE_DEPTH, minimum=1),
+        "item_ttl_seconds": _as_int(
+            hub.get("item_ttl_seconds"), ITEM_TTL_SECONDS, minimum=1
+        ),
+        "offline_retry_delay": _as_float(
+            hub.get("offline_retry_delay"), OFFLINE_RETRY_DELAY, minimum=0
+        ),
+        "max_attempts": _as_int(
+            hub.get("max_attempts"), MAX_ATTEMPTS, minimum=0, maximum=10
+        ),
+        "idle_wait_seconds": _as_int(
+            hub.get("idle_wait_seconds"), IDLE_WAIT_SECONDS, minimum=0
+        ),
+        "speak_timeout_seconds": _as_int(
+            hub.get("speak_timeout_seconds"), SPEAK_TIMEOUT_SECONDS, minimum=1
+        ),
+    }
+
+
+def _fixed_notify_audio():
+    """固定话术音频映射：面板配置（notify_hub.fixed_notify_audio）覆盖内置默认值。
+
+    文本键只读（面板不让改），这里只接受“换 wav 路径”；面板不会发未知键，
+    即便手改 YAML 发了未知键也会被采纳（与 hook 文本一致即生效），不静默丢弃。
+    """
+    merged = dict(FIXED_NOTIFY_AUDIO)
+    override = _notify_hub_config().get("fixed_notify_audio", {}) or {}
+    if isinstance(override, dict):
+        for key, value in override.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                merged[key] = value
+    return merged
+
 # Names the firmware's emoji collection carries (28): the 16 EMOJI_MAP values plus the
 # status faces. An unknown name makes the board keep the previous face without a word of
 # error, so the API rejects it instead of letting a typo look like a firmware bug.
@@ -118,7 +194,8 @@ class NotifyItem:
     def expired(self) -> bool:
         return (
             self.enqueued_at > 0
-            and time.monotonic() - self.enqueued_at > ITEM_TTL_SECONDS
+            and time.monotonic() - self.enqueued_at
+            > _notify_settings()["item_ttl_seconds"]
         )
 
 
@@ -138,7 +215,10 @@ def is_idle(conn) -> bool:
 
 class NotifyHub:
     def __init__(self) -> None:
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_DEPTH)
+        # 队列深度取面板配置（启动时配置已加载进缓存）；未配置用默认值 64。
+        self._queue: asyncio.Queue = asyncio.Queue(
+            maxsize=_notify_settings()["queue_depth"]
+        )
         self._worker: Optional[asyncio.Task] = None
         self._inflight: Optional[NotifyItem] = None
         # 正在等板子空闲的条目。它已出队（不在 _queue 里），但下一条要说的话就是它——
@@ -150,7 +230,9 @@ class NotifyHub:
     def start(self) -> None:
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run(), name="notify-hub")
-            self._logger.bind(tag=TAG).info("通知中台已启动（队列深度 {}）", QUEUE_DEPTH)
+            self._logger.bind(tag=TAG).info(
+                "通知中台已启动（队列深度 {}）", _notify_settings()["queue_depth"]
+            )
 
     def submit(self, item: NotifyItem) -> bool:
         if not item.enqueued_at:
@@ -185,14 +267,15 @@ class NotifyHub:
 
     def _requeue_later(self, item: NotifyItem, reason: str) -> None:
         """把条目延后重排，不阻塞其它设备的通知。"""
+        settings = _notify_settings()
         item.attempts += 1
         self._logger.bind(tag=TAG).warning(
-            f"{reason}，{OFFLINE_RETRY_DELAY:.0f} 秒后重排"
-            f"（第 {item.attempts}/{MAX_ATTEMPTS} 次，设备 {item.device_id}）: {item.text}"
+            f"{reason}，{settings['offline_retry_delay']:.0f} 秒后重排"
+            f"（第 {item.attempts}/{settings['max_attempts']} 次，设备 {item.device_id}）: {item.text}"
         )
 
         async def _later() -> None:
-            await asyncio.sleep(OFFLINE_RETRY_DELAY)
+            await asyncio.sleep(settings["offline_retry_delay"])
             self.submit(item)
 
         asyncio.create_task(_later(), name="notify-retry")
@@ -251,16 +334,17 @@ class NotifyHub:
                 self._queue.task_done()
 
     async def _handle(self, item: NotifyItem) -> None:
+        settings = _notify_settings()
         if item.expired():
-            self._drop(item, f"排队超过 {ITEM_TTL_SECONDS // 60} 分钟已过期")
+            self._drop(item, f"排队超过 {settings['item_ttl_seconds'] // 60} 分钟已过期")
             return
 
         conn = registry.get(item.device_id)
         if conn is None:
-            if item.attempts < MAX_ATTEMPTS:
+            if item.attempts < settings["max_attempts"]:
                 self._requeue_later(item, "设备不在线")
             else:
-                self._drop(item, f"设备离线且已重试 {MAX_ATTEMPTS} 次")
+                self._drop(item, f"设备离线且已重试 {settings['max_attempts']} 次")
             return
 
         if item.kind == "silent":
@@ -268,10 +352,10 @@ class NotifyHub:
             return
 
         if not await self._wait_idle(item):
-            if item.attempts < MAX_ATTEMPTS:
+            if item.attempts < settings["max_attempts"]:
                 self._requeue_later(item, "设备一直忙或排队期间断开")
             else:
-                self._drop(item, f"设备持续忙/断开且已重试 {MAX_ATTEMPTS} 次")
+                self._drop(item, f"设备持续忙/断开且已重试 {settings['max_attempts']} 次")
             return
 
         conn = registry.get(item.device_id)
@@ -280,10 +364,10 @@ class NotifyHub:
             return
 
         if not await self._speak(conn, item):
-            if item.attempts < MAX_ATTEMPTS:
+            if item.attempts < settings["max_attempts"]:
                 self._requeue_later(item, "发送失败")
             else:
-                self._drop(item, f"发送失败且已重试 {MAX_ATTEMPTS} 次")
+                self._drop(item, f"发送失败且已重试 {settings['max_attempts']} 次")
 
     async def _wait_idle(self, item: NotifyItem) -> bool:
         self._waiting = item
@@ -293,7 +377,8 @@ class NotifyHub:
             self._waiting = None
 
     async def _wait_idle_loop(self, item: NotifyItem) -> bool:
-        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        idle_wait = _notify_settings()["idle_wait_seconds"]
+        deadline = time.monotonic() + idle_wait
         announced = False
         while time.monotonic() < deadline:
             conn = registry.get(item.device_id)
@@ -306,11 +391,11 @@ class NotifyHub:
             if not announced:
                 announced = True
                 self._logger.bind(tag=TAG).info(
-                    f"设备 {item.device_id} 正忙，通知排队等待（最多 {IDLE_WAIT_SECONDS} 秒）"
+                    f"设备 {item.device_id} 正忙，通知排队等待（最多 {idle_wait} 秒）"
                 )
             await asyncio.sleep(IDLE_POLL_SECONDS)
         self._logger.bind(tag=TAG).warning(
-            f"设备 {item.device_id} 忙了 {IDLE_WAIT_SECONDS} 秒仍未空闲"
+            f"设备 {item.device_id} 忙了 {idle_wait} 秒仍未空闲"
         )
         return False
 
@@ -355,7 +440,8 @@ class NotifyHub:
 
             # 固定话术命中缓存：直发预生成音频，跳过 EdgeTTS 现合成。
             # 缓存 miss/文件损坏不是错误，只是慢一点——回落实时合成，别毒化连接。
-            cached_audio = FIXED_NOTIFY_AUDIO.get(item.text)
+            # 映射可由面板改（notify_hub.fixed_notify_audio），只换 wav 路径。
+            cached_audio = _fixed_notify_audio().get(item.text)
             if cached_audio and await self._speak_cached(conn, item, cached_audio):
                 conn.client_is_speaking = False
                 return True
@@ -408,7 +494,7 @@ class NotifyHub:
             pass
 
     async def _wait_spoken(self, conn, item: NotifyItem) -> None:
-        deadline = time.monotonic() + SPEAK_TIMEOUT_SECONDS
+        deadline = time.monotonic() + _notify_settings()["speak_timeout_seconds"]
         while time.monotonic() < deadline:
             if not getattr(conn, "client_is_speaking", False):
                 return
