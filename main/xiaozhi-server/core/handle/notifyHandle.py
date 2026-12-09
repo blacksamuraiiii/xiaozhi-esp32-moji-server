@@ -197,21 +197,32 @@ def _resolve_combo(text):
 
 
 def _combo_cache_path(first, second):
-    key = hashlib.md5(f"{first}|{second}".encode("utf-8")).hexdigest()[:12]
+    # v2：拼接前裁掉两段首尾静音（EdgeTTS 每段自带约 0.2 s 开头、0.55 s 结尾静音，
+    # 直接 concat 会留 0.7 s 空洞）。版本号进键，升级后不再命中旧缓存。
+    key = hashlib.md5(f"v2|{first}|{second}".encode("utf-8")).hexdigest()[:12]
     return os.path.join("config", "assets", f"combo_{key}.wav")
 
 
 def _concat_wavs(first, second, out_path):
-    """ffmpeg 把两段 wav 拼成一条（同一音色合成，采样率/声道一致）。"""
+    """ffmpeg 把两段 wav 拼成一条：各自裁掉首尾静音后再 concat。
+
+    silenceremove 裁开头，areverse 两次裁结尾；阈值 -45 dB 保留自然尾音。
+    """
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False
+    trim = "silenceremove=start_periods=1:start_threshold=-45dB"
+    filter_complex = (
+        f"[0:a]{trim},areverse,{trim},areverse[a];"
+        f"[1:a]{trim},areverse,{trim},areverse[b];"
+        f"[a][b]concat=n=2:v=0:a=1[out]"
+    )
     try:
         result = subprocess.run(
             [
                 ffmpeg, "-y", "-loglevel", "error",
                 "-i", first, "-i", second,
-                "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[out]",
+                "-filter_complex", filter_complex,
                 "-map", "[out]", out_path,
             ],
             capture_output=True, text=True, timeout=30,
