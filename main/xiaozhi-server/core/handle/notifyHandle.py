@@ -149,8 +149,53 @@ def _fixed_notify_audio():
     return merged
 
 
-# 固定话术动作词：文本里出现任一个却没命中整句缓存 → 说明 hook 文案改了或音频缺失。
-NOTIFY_ACTION_WORDS = ("任务已完成", "需要你授权", "需要你做出选择")
+# 固定话术：hook 文本 -> (agent, 动作 key)。动作词是识别用的固定锚点，
+# 播报文字可以由面板自定义（notify_hub.fixed_texts），音频按自定义文字重新生成。
+FIXED_NOTIFY_AGENTS = (
+    ("Hermes ", "hook_notify"),
+    ("DSH", "dsh_notify"),
+    ("WorkBuddy", "workbuddy_notify"),
+)
+FIXED_NOTIFY_ACTIONS = {
+    "任务已完成": "done",
+    "需要你授权": "approval",
+    "需要你做出选择": "clarify",
+}
+FIXED_NOTIFY_TEXTS = {
+    "done": "任务已完成",
+    "approval": "需要你授权",
+    "clarify": "需要你做出选择",
+}
+NOTIFY_ACTION_WORDS = tuple(FIXED_NOTIFY_ACTIONS)
+
+
+def _fixed_texts():
+    """三个动作的播报文字：面板配置覆盖内置默认。"""
+    cfg = _notify_hub_config().get("fixed_texts", {}) or {}
+    texts = dict(FIXED_NOTIFY_TEXTS)
+    if isinstance(cfg, dict):
+        for key in texts:
+            value = cfg.get(key)
+            if isinstance(value, str) and value.strip():
+                texts[key] = value
+    return texts
+
+
+def _fixed_audio_for(text):
+    """hook 文本 -> 预生成整句 wav；文件不存在返回 None（交由实时 TTS 兜底）。
+
+    只按 agent 前缀 + 动作词识别，播报文件名固定为 <agent>_<key>.wav，
+    面板保存自定义文字后由 regenerate 接口覆盖同名文件。
+    """
+    for prefix, stem in FIXED_NOTIFY_AGENTS:
+        if not text.startswith(prefix):
+            continue
+        rest = text[len(prefix):].strip()
+        for action, key in FIXED_NOTIFY_ACTIONS.items():
+            if rest == action:
+                path = os.path.join("config", "assets", f"{stem}_{key}.wav")
+                return path if os.path.isfile(path) else None
+    return None
 
 
 def _looks_like_action(text):
@@ -456,6 +501,8 @@ class NotifyHub:
             # 拼接模式优先：3 条动作 + n 条 agent 名，首次命中拼一条并缓存；
             # 整条文本映射（旧 9 条）作为回退。
             cached_audio = _fixed_notify_audio().get(item.text)
+            if not cached_audio:
+                cached_audio = _fixed_audio_for(item.text)
             if not cached_audio and _looks_like_action(item.text):
                 # hook 改了文案、或面板改了音频表 → 静默回落实时 TTS。
                 # 打一条 WARN 带原文，方便对照 hook 文本排查失配。
