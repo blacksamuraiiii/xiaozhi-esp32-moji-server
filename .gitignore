@@ -202,9 +202,8 @@ sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
 main/xiaozhi-server/tools/
 
 # Runtime-generated audio cache: missing files fall back to live TTS, never commit.
-main/xiaozhi-server/config/assets/*_notify_*.wav
+# 例外：固定话术整句音频（*_notify_*.wav，3 动作 × n agent）入库，开箱即用；
+# 换音色或新增 agent 跑 tools/gen-notify-audio.py 重生成。
 main/xiaozhi-server/config/assets/wakeup_words/
 
-# 通知拼接音频（name_*.wav / action_*.wav）入库：开箱即用，由 tools/gen-notify-audio.py
-# 按 zh-CN-XiaoxiaoNeural 生成；换音色请重跑脚本。组合缓存运行时产出，不入库。
-main/xiaozhi-server/config/assets/combo_*.wav
+# 固定话术整句音频（*_notify_*.wav）已改为入库（见上），combo 拼接缓存不再使用。

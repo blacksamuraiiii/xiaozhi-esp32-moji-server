@@ -149,106 +149,13 @@ def _fixed_notify_audio():
     return merged
 
 
-# 拼接模式的默认音频：3 条动作 + 每个 agent 一条名字。
-# 预生成量 n+3，而不是 n×3；组合音频在首次命中时用 ffmpeg 拼一条并缓存。
-NOTIFY_COMBO_DEFAULTS = {
-    "agents": {
-        "Hermes": "config/assets/name_hermes.wav",
-        "DSH": "config/assets/name_dsh.wav",
-        "WorkBuddy": "config/assets/name_workbuddy.wav",
-    },
-    "actions": {
-        "任务已完成": "config/assets/action_done.wav",
-        "需要你授权": "config/assets/action_approval.wav",
-        "需要你做出选择": "config/assets/action_clarify.wav",
-    },
-}
+# 固定话术动作词：文本里出现任一个却没命中整句缓存 → 说明 hook 文案改了或音频缺失。
+NOTIFY_ACTION_WORDS = ("任务已完成", "需要你授权", "需要你做出选择")
 
 
-def _notify_combo_config():
-    """返回 (agents, actions)：面板配置覆盖内置默认，空/非字符串值忽略。"""
-    cfg = _notify_hub_config().get("fixed_notify", {}) or {}
-    agents = dict(NOTIFY_COMBO_DEFAULTS["agents"])
-    actions = dict(NOTIFY_COMBO_DEFAULTS["actions"])
-    if isinstance(cfg.get("agents"), dict):
-        for key, value in cfg["agents"].items():
-            if isinstance(key, str) and isinstance(value, str) and value.strip():
-                agents[key] = value
-    if isinstance(cfg.get("actions"), dict):
-        for key, value in cfg["actions"].items():
-            if isinstance(key, str) and isinstance(value, str) and value.strip():
-                actions[key] = value
-    return agents, actions
+def _looks_like_action(text):
+    return any(word in text for word in NOTIFY_ACTION_WORDS)
 
-
-def _resolve_combo(text):
-    """「Hermes 任务已完成」→ (agent 音频, 动作音频)；不匹配返回 None。
-
-    文本照 hook 原样：Hermes 三条带空格，DSH/WorkBuddy 不带；按 agent 名前缀
-    （最长优先）切，剩余部分 strip 后查动作表，不靠空格硬拆。
-    """
-    agents, actions = _notify_combo_config()
-    for name in sorted(agents, key=len, reverse=True):
-        if text.startswith(name):
-            action = actions.get(text[len(name):].strip())
-            if action:
-                return agents[name], action
-    return None
-
-
-def _combo_cache_path(first, second):
-    # v2：拼接前裁掉两段首尾静音（EdgeTTS 每段自带约 0.2 s 开头、0.55 s 结尾静音，
-    # 直接 concat 会留 0.7 s 空洞）。版本号进键，升级后不再命中旧缓存。
-    key = hashlib.md5(f"v2|{first}|{second}".encode("utf-8")).hexdigest()[:12]
-    return os.path.join("config", "assets", f"combo_{key}.wav")
-
-
-def _concat_wavs(first, second, out_path):
-    """ffmpeg 把两段 wav 拼成一条：各自裁掉首尾静音后再 concat。
-
-    silenceremove 裁开头，areverse 两次裁结尾；阈值 -45 dB 保留自然尾音。
-    """
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        return False
-    trim = "silenceremove=start_periods=1:start_threshold=-45dB"
-    filter_complex = (
-        f"[0:a]{trim},areverse,{trim},areverse[a];"
-        f"[1:a]{trim},areverse,{trim},areverse[b];"
-        f"[a][b]concat=n=2:v=0:a=1[out]"
-    )
-    try:
-        result = subprocess.run(
-            [
-                ffmpeg, "-y", "-loglevel", "error",
-                "-i", first, "-i", second,
-                "-filter_complex", filter_complex,
-                "-map", "[out]", out_path,
-            ],
-            capture_output=True, text=True, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and os.path.isfile(out_path)
-
-
-def _looks_like_combo(text):
-    """文本里出现已配置的 agent 名或动作句 → 本应是拼接话术，便于失配时告警。"""
-    agents, actions = _notify_combo_config()
-    return any(name in text for name in agents) or any(action in text for action in actions)
-
-
-def _combo_audio_for(text):
-    """组合音频路径：缓存命中直接返回，未命中先拼再返回；失败返回 None。"""
-    pair = _resolve_combo(text)
-    if not pair:
-        return None
-    out_path = _combo_cache_path(pair[0], pair[1])
-    if os.path.isfile(out_path):
-        return out_path
-    if _concat_wavs(pair[0], pair[1], out_path):
-        return out_path
-    return None
 
 # Names the firmware's emoji collection carries (28): the 16 EMOJI_MAP values plus the
 # status faces. An unknown name makes the board keep the previous face without a word of
@@ -548,14 +455,12 @@ class NotifyHub:
             # 缓存 miss/文件损坏不是错误，只是慢一点——回落实时合成，别毒化连接。
             # 拼接模式优先：3 条动作 + n 条 agent 名，首次命中拼一条并缓存；
             # 整条文本映射（旧 9 条）作为回退。
-            cached_audio = await asyncio.to_thread(_combo_audio_for, item.text)
-            if not cached_audio:
-                cached_audio = _fixed_notify_audio().get(item.text)
-            if not cached_audio and _looks_like_combo(item.text):
-                # hook 改了文案、或面板改了 agent/动作表 → 静默回落实时 TTS。
+            cached_audio = _fixed_notify_audio().get(item.text)
+            if not cached_audio and _looks_like_action(item.text):
+                # hook 改了文案、或面板改了音频表 → 静默回落实时 TTS。
                 # 打一条 WARN 带原文，方便对照 hook 文本排查失配。
                 self._logger.bind(tag=TAG).warning(
-                    f"通知文本未命中固定话术（组合与整句都未命中），回落实时 TTS：{item.text!r}"
+                    f"通知文本未命中固定话术，回落实时 TTS：{item.text!r}"
                 )
             if cached_audio and await self._speak_cached(conn, item, cached_audio):
                 conn.client_is_speaking = False
