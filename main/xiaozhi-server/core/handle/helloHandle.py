@@ -281,7 +281,10 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
 
     # 唤醒回复预设（面板 wakeup_replies）：键缺失走老行为；enable=false 不播回复
     # （唤醒词当作普通话语交给 LLM）；enable=true 按健康状态选句，播对应的缓存音频。
-    # 缓存未命中时后台刷新、下次唤醒可用，本次走老随机回复（不断网时不现调 TTS）。
+    # 缓存未命中时后台刷新、下次唤醒可用；本次若健康（healthy）走老随机回复兜底，
+    # 若已记录故障（非 healthy）则不播随机句——「我在」类话术会谎报正常，而
+    # 对应故障句的音频刷新要调 TTS，离线时永远失败，随机句就成了永久误导。
+    # 此时唤醒词交给 LLM 既有链路：调用失败会上报健康，后续唤醒保持沉默不撒谎。
     replies, enabled = _wakeup_replies_config(conn)
     if replies is not None:
         if not enabled:
@@ -294,6 +297,11 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
             return True
         if not _wakeup_reply_lock.locked():
             _spawn(refresh_wakeup_reply_cache(conn), "wakeup-reply-cache")
+        if status != "healthy":
+            conn.logger.bind(tag=TAG).info(
+                f"唤醒回复预设缓存未命中且状态异常({status})，本次不播随机句"
+            )
+            return False
 
     # 老行为：随机缓存回复（wakeup_replies 未配置时保持与现在一致）
     response = wakeup_words_config.get_wakeup_response(voice)
