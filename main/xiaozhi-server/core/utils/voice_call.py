@@ -1,6 +1,6 @@
 """语音呼名共用的文本工具：句首呼名匹配与播报文本清洗。
 
-被 hermes_bridge（子进程）与 dsh_bridge（中台任务中转）共用。
+被 voice_agents（配置驱动的呼名分发：command 子进程 / queue 任务中转）使用。
 """
 
 import re

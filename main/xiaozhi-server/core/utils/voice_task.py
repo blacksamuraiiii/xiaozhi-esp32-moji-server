@@ -1,7 +1,7 @@
 """语音呼名任务中转：内存登记表 + 长轮询（/api/voice-task/next）+ 回传（/api/voice-task/reply）。
 
 DSH 等宿主插件只做 HTTP 客户端（不开端口）：它空闲时长轮询取任务，执行完把
-最终文本 POST 回来。dsh_bridge.ask() 在这里 submit 一条任务并等待结果 future。
+最终文本 POST 回来。voice_agents._ask_queue() 在这里 submit 一条任务并等待结果 future。
 
 约定：
 - 同一 source 同一时刻最多一条在途：取走后到回传前，再有取任务请求直接返回 None。

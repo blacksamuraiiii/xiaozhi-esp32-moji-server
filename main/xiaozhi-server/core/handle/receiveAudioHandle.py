@@ -11,7 +11,7 @@ from core.handle.intentHandler import handle_user_intent
 from core.utils.output_counter import check_device_output_limit
 from core.handle.sendAudioHandle import send_stt_message, SentenceType
 from core.utils.asr_text import correct_and_record
-from core.utils import hermes_bridge, dsh_bridge, wb_bridge
+from core.utils import voice_agents
 
 TAG = __name__
 
@@ -102,16 +102,8 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
     if conn.client_is_speaking and conn.client_listen_mode != "manual":
         await handleAbortMessage(conn)
 
-    # 呼名 hermes：交给本机 Hermes CLI，回复经 notify_hub 播报（v0，不经 LLM）
-    if await hermes_bridge.maybe_handle(conn, actual_text):
-        return
-
-    # 呼名 DSH：作为语音任务交 DSH 插件（长轮询取走），回传结果经 notify_hub 播报
-    if await dsh_bridge.maybe_handle(conn, actual_text):
-        return
-
-    # 呼名 WorkBuddy：作为语音任务交 WorkBuddy 常驻桥（长轮询取走），回传结果经 notify_hub 播报
-    if await wb_bridge.maybe_handle(conn, actual_text):
+    # 呼名转 agent（配置驱动，voice_agents）：命中则交给对应 agent，回答经 notify_hub 播报
+    if await voice_agents.maybe_handle(conn, actual_text):
         return
 
     # 首先进行意图分析，使用实际文本内容
