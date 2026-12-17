@@ -262,6 +262,9 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
             conn.client_aec = True
 
     await conn.websocket.send(json.dumps(conn.welcome_msg))
+    # 握手/唤醒也算一次活动：避免 WS 建连静默 >120 秒后首次唤醒，第一帧静音就被
+    # no_voice_close_connect 按建连时间算出的沉默时长立刻断链
+    conn.last_activity_time = time.time() * 1000
 
     # The device waits for the server hello before processing MCP messages.
     if features and features.get("mcp"):

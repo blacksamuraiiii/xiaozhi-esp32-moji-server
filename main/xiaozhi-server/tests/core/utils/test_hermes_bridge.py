@@ -22,6 +22,15 @@ def test_match_with_content_and_greetings():
     assert hermes_bridge.match_call("赫米斯 帮我看看") == ("帮我看看", False)
 
 
+def test_match_with_lead_ins():
+    # 真实识别原文：问一下herme现在几点？（见 2026-12-17 12:46 日志）
+    assert hermes_bridge.match_call("问一下herme现在几点？") == ("现在几点", False)
+    assert hermes_bridge.match_call("问一下 hermes 现在几点") == ("现在几点", False)
+    assert hermes_bridge.match_call("请问hermes明天天气") == ("明天天气", False)
+    assert hermes_bridge.match_call("帮我问一下 hermes 周报写完没") == ("周报写完没", False)
+    assert hermes_bridge.match_call("问问她什么时候回来") is None
+
+
 def test_match_rejects_non_boundary_and_normal_text():
     assert hermes_bridge.match_call("hermescode 怎么用") is None
     assert hermes_bridge.match_call("今天几号") is None

@@ -23,7 +23,9 @@ from config.logger import setup_logging
 TAG = __name__
 logger = setup_logging()
 
-DEFAULT_NAMES = ["hermes", "赫米斯", "赫尔墨斯", "赫密斯", "荷米斯", "赫梅斯", "小赫"]
+DEFAULT_NAMES = [
+    "hermes", "herme", "赫米斯", "赫尔墨斯", "赫密斯", "荷米斯", "赫梅斯", "小赫",
+]
 DEFAULT_TIMEOUT = 60
 DEFAULT_MAX_CHARS = 300
 VOICE_HINT = "（回复会被语音播报：请用中文口语简短回答，不超过 80 字，不要用 Markdown、列表或代码块。）"
@@ -31,7 +33,9 @@ EMPTY_REPLY_TEXT = "Hermes 没回话，稍后再试一次"
 ONLY_NAME_REPLY = "我在"
 
 # 招呼语按长度降序，避免 hi 先吃掉 hey/hei 的开头
-_GREETINGS = ("hey", "hai", "hei", "hi", "he", "h", "嗨", "嘿")
+_GREETINGS = ("hey", "hei", "hi", "嗨", "嘿")
+# 句首的引语：允许「问一下 hermes 现在几点」「请问 hermes …」这类自然说法
+_LEAD_INS = ("帮我问问", "帮我问一下", "帮我问", "问一下", "问下", "问问", "请问", "麻烦", "找", "叫", "让", "跟", "和", "对")
 _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
 _ASCII_TOKEN = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]")
 _SEP = r"[\s,，、.。!！?？:：]*"
@@ -95,25 +99,27 @@ def _name_pattern(name: str) -> str:
     return body
 
 
-def _greeting_pattern() -> str:
-    alts = "|".join(re.escape(g) for g in _GREETINGS)
-    return rf"(?:(?:{alts}){_SEP})?"
+def _prefix_pattern() -> str:
+    words = sorted(set(_GREETINGS) | set(_LEAD_INS), key=len, reverse=True)
+    alts = "|".join(re.escape(w) for w in words)
+    return rf"(?:(?:{alts}){_SEP})*"
 
 
 def match_call(text: str, names=None):
     """句首呼名匹配。命中返回 (content, only_name)，未命中返回 None。
 
-    规则：句首可选招呼语（嗨/嘿/hi/hey/…）+ 称呼；称呼后允许标点/空格；
-    英文称呼结尾不得紧跟字母数字（"hermescode" 不算叫 hermes）。
+    规则：句首允许招呼语与引语任意组合（「嗨」「问一下」「请问」），再跟称呼；
+    称呼后允许标点/空格；英文称呼结尾不得紧跟字母数字（"hermescode" 不算）。
     """
     if not text:
         return None
     stripped = text.strip()
     if not stripped:
         return None
+    prefix = _prefix_pattern()
     for name in sorted(_names(names), key=len, reverse=True):
         pattern = re.compile(
-            rf"^{_greeting_pattern()}{_name_pattern(name)}{_SEP}(?P<rest>.*)$",
+            rf"^{prefix}{_name_pattern(name)}{_SEP}(?P<rest>.*)$",
             re.IGNORECASE | re.DOTALL,
         )
         found = pattern.match(stripped)

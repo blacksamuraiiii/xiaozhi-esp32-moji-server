@@ -36,6 +36,9 @@ class ListenTextMessageHandler(TextMessageHandler):
             # 设备从播放模式切回录音模式,清除所有音频状态和缓冲区
             conn.discard_queued_audio()
             conn.reset_audio_states()
+            # 开始拾音算一次活动：WS 建连早于唤醒 120 秒以上时，不刷新会被
+            # no_voice_close_connect 用建连时间算出的沉默时长立刻断链（唤醒后还没开口就退出 listening）
+            conn.last_activity_time = time.time() * 1000
         elif msg_json["state"] == "stop":
             if conn.asr is None:
                 conn.mark_pending_voice_stop()
