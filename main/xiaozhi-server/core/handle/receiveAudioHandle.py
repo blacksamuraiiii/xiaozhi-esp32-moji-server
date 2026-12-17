@@ -10,6 +10,7 @@ from core.handle.abortHandle import handleAbortMessage
 from core.handle.intentHandler import handle_user_intent
 from core.utils.output_counter import check_device_output_limit
 from core.handle.sendAudioHandle import send_stt_message, SentenceType
+from core.utils.asr_text import correct_and_record
 
 TAG = __name__
 
@@ -77,6 +78,9 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
     except (json.JSONDecodeError, KeyError):
         # 如果解析失败，继续使用原始文本
         pass
+
+    # 识别后纠错（asr_corrections）+ 最近识别记录；须在意图识别与对话之前
+    actual_text = correct_and_record(conn, actual_text)
 
     # 说话人名供提示词注入；声纹身份走 speaker 快照，不挂连接
     conn.current_speaker = speaker_name
