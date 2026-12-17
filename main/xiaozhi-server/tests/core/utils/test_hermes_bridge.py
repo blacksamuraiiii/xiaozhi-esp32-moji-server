@@ -97,6 +97,23 @@ async def test_ask_missing_binary():
 
 
 @pytest.mark.asyncio
+async def test_ask_sets_voice_source_and_yolo_flag(tmp_path):
+    exe = _script(tmp_path, 'echo "args=$*"\n')
+    ok, text = await hermes_bridge.ask("帮我查天气", command=exe, timeout=10)
+    assert ok is True
+    assert "--yolo" in text and "--oneshot" in text and "-Q" in text
+    assert "--source tool" in text
+
+
+@pytest.mark.asyncio
+async def test_ask_yolo_false_omits_flag(tmp_path):
+    exe = _script(tmp_path, 'echo "env=$XIAOZHI_VOICE_BRIDGE args=$*"\n')
+    ok, text = await hermes_bridge.ask("帮我查天气", command=exe, timeout=10, yolo=False)
+    assert ok is True
+    assert "env=" in text and "--yolo" not in text
+
+
+@pytest.mark.asyncio
 async def test_maybe_handle_only_name(monkeypatch):
     seen = []
 
@@ -116,7 +133,7 @@ async def test_maybe_handle_with_content(monkeypatch):
     class Conn:
         device_id = "dev1"
 
-    async def fake_ask(query, command="", timeout=0, max_chars=0):
+    async def fake_ask(query, command="", timeout=0, max_chars=0, yolo=False):
         calls.append(query)
         return True, "查到了，明天晴"
 

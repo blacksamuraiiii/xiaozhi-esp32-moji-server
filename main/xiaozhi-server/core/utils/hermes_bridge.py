@@ -76,6 +76,7 @@ def settings() -> dict:
         "command": str(cfg.get("command") or "").strip(),
         "timeout_seconds": _int_setting(cfg.get("timeout_seconds"), DEFAULT_TIMEOUT),
         "max_reply_chars": _int_setting(cfg.get("max_reply_chars"), DEFAULT_MAX_CHARS),
+        "yolo": bool(cfg.get("yolo", True)),
     }
 
 
@@ -147,16 +148,28 @@ def clean_reply(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
 
 
 async def ask(query: str, command: str = "", timeout: int = DEFAULT_TIMEOUT,
-             max_chars: int = DEFAULT_MAX_CHARS):
-    """跑一次 hermes chat -q，返回 (ok, text)。失败 text 是给用户播报的话。"""
+             max_chars: int = DEFAULT_MAX_CHARS, yolo: bool = True):
+    """跑一次 hermes chat -q，返回 (ok, text)。失败 text 是给用户播报的话。
+
+    yolo=True 时加 --yolo：语音一端没法点授权，单次调用直接放行危险命令审批
+    （只作用于这一次子进程，日常 CLI 会话仍走 approvals.mode=smart）。
+    --source tool 标记会话来源（Hermes 只接受内置来源值，任意字符串会让模型连接报
+    invalid_params），供 ~/.hermes/scripts/hook-notify.sh 识别：回答由桥接自己播报，
+    按 state.db 的 source 静默「Hermes 任务已完成」等 hook 提示音。
+    （环境变量传不到 hook 子进程：hook 跑在 gateway 的进程里。）
+    """
     exe = resolve_command(command)
     if not exe:
         logger.bind(tag=TAG).warning("找不到 hermes 可执行文件（hermes_bridge.command）")
         return False, EMPTY_REPLY_TEXT
     prompt = f"{query}\n\n{VOICE_HINT}"
+    cmd_args = [exe, "chat", "-q", prompt, "--oneshot", "-Q"]
+    if yolo:
+        cmd_args.append("--yolo")
+    cmd_args += ["--source", "tool"]
     try:
         proc = await asyncio.create_subprocess_exec(
-            exe, "chat", "-q", prompt, "--oneshot", "-Q",
+            *cmd_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=os.environ.copy(),
@@ -229,6 +242,7 @@ async def maybe_handle(conn, text: str) -> bool:
         command=cfg["command"],
         timeout=cfg["timeout_seconds"],
         max_chars=cfg["max_reply_chars"],
+        yolo=cfg["yolo"],
     )
     logger.bind(tag=TAG).info(f"hermes 回复（ok={ok}）: {reply[:120]}")
     _submit(conn, reply)
