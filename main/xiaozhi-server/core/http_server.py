@@ -82,6 +82,9 @@ class SimpleHttpServer:
                         # 消息中台：Hermes / DSH 等 hook 推提醒给板子
                         web.post("/api/notify", self.notify_handler.handle_notify),
                         web.get("/api/sessions", self.notify_handler.handle_sessions),
+                        # 语音呼名任务中转：DSH 插件长轮询取任务 / 回传回答
+                        web.get("/api/voice-task/next", self.notify_handler.handle_voice_task_next),
+                        web.post("/api/voice-task/reply", self.notify_handler.handle_voice_task_reply),
                     ]
                 )
 

@@ -8,6 +8,7 @@ when it is missing, which would silently invalidate every hook.
 
 import hmac
 import json
+import re
 
 from aiohttp import web
 
@@ -19,6 +20,7 @@ from core.handle.notifyHandle import (
     NotifyItem,
     notify_hub,
 )
+from core.utils.voice_task import MAX_WAIT_SECONDS, registry as voice_task_registry
 
 TAG = __name__
 
@@ -134,5 +136,69 @@ class NotifyHandler(BaseHandler):
                  "failed": notify_hub.failed},
                 ensure_ascii=False,
             ),
+            content_type="application/json",
+        )
+
+    # ── 语音呼名任务中转（DSH 等宿主插件长轮询取任务 / 回传回答） ──
+
+    async def handle_voice_task_next(self, request):
+        if not self.notify_key:
+            return self._error(503, "server.auth_key 未配置：请在 data/.config.yaml 中固定它")
+        if not self._authorized(request):
+            return self._error(401, "X-Notify-Key 无效")
+        source = str(request.query.get("source", "")).strip().lower()
+        if not source:
+            return self._error(400, "source 不能为空")
+        if not re.fullmatch(r"[a-z0-9_-]{1,32}", source):
+            return self._error(400, "source 只允许小写字母、数字、下划线、横线，长度 1-32")
+        raw_wait = request.query.get("wait", "20")
+        try:
+            wait = float(raw_wait)
+        except (TypeError, ValueError):
+            wait = 20.0
+        wait = max(1.0, min(wait, float(MAX_WAIT_SECONDS)))
+        task = await voice_task_registry.next(source, wait)
+        return web.Response(
+            text=json.dumps({"ok": True, "task": task}, ensure_ascii=False),
+            content_type="application/json",
+        )
+
+    async def handle_voice_task_reply(self, request):
+        if not self.notify_key:
+            return self._error(503, "server.auth_key 未配置：请在 data/.config.yaml 中固定它")
+        if not self._authorized(request):
+            return self._error(401, "X-Notify-Key 无效")
+        try:
+            payload = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            return self._error(400, "请求体必须是 JSON")
+        if not isinstance(payload, dict):
+            return self._error(400, "请求体必须是 JSON 对象")
+
+        task_id = payload.get("id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            return self._error(400, "id 不能为空")
+        ok = payload.get("ok", True)
+        if not isinstance(ok, bool):
+            return self._error(400, "ok 必须是布尔值")
+        text = payload.get("text", "")
+        if not isinstance(text, str):
+            return self._error(400, "text 必须是字符串")
+        text = text.strip()
+        if len(text) > 4000:
+            return self._error(400, "text 超过 4000 字")
+        if ok and not text:
+            return self._error(400, "text 不能为空")
+        error = payload.get("error", "")
+        if not isinstance(error, str):
+            return self._error(400, "error 必须是字符串")
+
+        if not voice_task_registry.reply(task_id.strip(), text, ok, error[:300]):
+            return self._error(404, "任务不存在或已过期")
+        self.logger.bind(tag=TAG).info(
+            f"收到语音任务回答 id={task_id.strip()} ok={ok} 字数={len(text)}"
+        )
+        return web.Response(
+            text=json.dumps({"ok": True}, ensure_ascii=False),
             content_type="application/json",
         )
