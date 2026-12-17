@@ -67,7 +67,7 @@ DEFAULT_AGENTS = {
         "log_tag": "wb",
         "mode": "queue",
         "names": [
-            "workbuddy", "work buddy", "wb", "w b",
+            "workbuddy", "work buddy", "work body", "work budy", "wb", "w b",
             "沃克巴迪", "沃克巴蒂", "沃克巴得",
         ],
     },

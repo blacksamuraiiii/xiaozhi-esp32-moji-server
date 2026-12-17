@@ -57,6 +57,11 @@ def test_find_agent_matching_all_defaults():
     assert voice_agents.find_agent("问一下dsh现在几点？")[0]["id"] == "dsh"
     assert voice_agents.find_agent("问一下迪艾斯现在几点")[1] == ("现在几点", False)
     assert voice_agents.find_agent("问一下 work buddy 现在几点")[0]["id"] == "workbuddy"
+    # 真实 ASR 原文（2026-12-17 15:56 日志）：帮我问一下work body现在几点。
+    assert voice_agents.find_agent("帮我问一下work body现在几点。") == (
+        voice_agents.find_agent("workbuddy")[0], ("现在几点", False)
+    )
+    assert voice_agents.find_agent("问一下 work budy 现在几点")[0]["id"] == "workbuddy"
     assert voice_agents.find_agent("帮我问一下 wb 几点了")[1] == ("几点了", False)
     assert voice_agents.find_agent("问一下沃克巴迪现在几点")[1] == ("现在几点", False)
     assert voice_agents.find_agent("hermescode 怎么用") is None
