@@ -139,6 +139,23 @@ async def test_queue_timeout_and_failures():
 
 
 @pytest.mark.asyncio
+async def test_queue_no_active_session_hint_is_spoken():
+    agent = voice_agents.load_agents({})[2]  # workbuddy
+
+    async def responder():
+        task = await voice_agents.voice_tasks.next("workbuddy", 1.0)
+        voice_agents.voice_tasks.reply(
+            task["id"], "", False, "WorkBuddy 没有活跃会话，请先在 WorkBuddy 里说句话"
+        )
+
+    r = asyncio.create_task(responder())
+    ok, text = await voice_agents._ask_queue(agent, "现在几点")
+    await r
+    assert ok is False
+    assert text == "WorkBuddy 没有活跃会话，请先在 WorkBuddy 里说句话"
+
+
+@pytest.mark.asyncio
 async def test_only_name_reply(monkeypatch):
     seen = []
 

@@ -190,6 +190,17 @@ def _error_texts(agent: dict):
     )
 
 
+NO_ACTIVE_SESSION_HINTS = ("没有活跃会话", "会话中途结束")
+
+
+def _failure_reply(agent: dict, error: str, fallback: str) -> str:
+    """宿主失败原因里有可播报的当前状况（如会话已结束）时，优先于通用兜底话术。"""
+    if any(hint in error for hint in NO_ACTIVE_SESSION_HINTS):
+        label = agent["label"]
+        return f"{label} 没有活跃会话，请先在 {label} 里说句话"
+    return fallback
+
+
 async def _ask_command(agent: dict, content: str):
     """command 模式：起一次子进程，stdout 即回答。返回 (ok, text)。"""
     empty_text, timeout_text = _error_texts(agent)
@@ -253,9 +264,9 @@ async def _ask_queue(agent: dict, content: str):
         logger.bind(tag=TAG).warning(f"{agent['log_tag']} 超时（{timeout} 秒）: {content[:80]}")
         return False, timeout_text
     if not isinstance(result, dict) or not result.get("ok"):
-        error = (result or {}).get("error") if isinstance(result, dict) else ""
-        logger.bind(tag=TAG).warning(f"{agent['log_tag']} 任务失败: {str(error)[:120]}")
-        return False, empty_text
+        error = str((result or {}).get("error") or "") if isinstance(result, dict) else ""
+        logger.bind(tag=TAG).warning(f"{agent['log_tag']} 任务失败: {error[:120]}")
+        return False, _failure_reply(agent, error, empty_text)
     reply = clean_reply(str(result.get("text") or ""), agent["max_reply_chars"])
     if not reply:
         return False, empty_text
