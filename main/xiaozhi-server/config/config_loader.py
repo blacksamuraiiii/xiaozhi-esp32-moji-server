@@ -48,7 +48,16 @@ async def load_config():
     # 这里读完主配置后深合并覆盖同名键；文件不存在时行为与现在完全一致。
     admin_override_path = get_project_dir() + "data/.config.admin.yaml"
     if os.path.exists(admin_override_path):
-        admin_override = read_config(admin_override_path)
+        try:
+            admin_override = read_config(admin_override_path)
+        except (OSError, yaml.YAMLError) as exc:
+            # 手改坏了覆盖文件不能让整个服务端起不来：记警告、忽略该文件（muse 存量 N4）。
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "data/.config.admin.yaml 解析失败，已忽略该覆盖文件：%s", exc
+            )
+            admin_override = None
         if isinstance(admin_override, dict):
             config = merge_configs(config, admin_override)
     # 初始化目录

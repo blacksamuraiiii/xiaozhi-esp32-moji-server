@@ -420,7 +420,12 @@ class NotifyHub:
             return
 
         if item.kind == "silent":
-            await self._alert(conn, item)
+            if await self._alert(conn, item):
+                return
+            if item.attempts < settings["max_attempts"]:
+                self._requeue_later(item, "无声提醒发送失败")
+            else:
+                self._drop(item, f"无声提醒发送失败且已重试 {settings['max_attempts']} 次")
             return
 
         if not await self._wait_idle(item):
@@ -585,21 +590,28 @@ class NotifyHub:
         )
         conn.clearSpeakStatus()
 
-    async def _alert(self, conn, item: NotifyItem) -> None:
+    async def _alert(self, conn, item: NotifyItem) -> bool:
         conn.client_abort = False
-        await conn.websocket.send(
-            json.dumps(
-                {
-                    "type": "alert",
-                    "status": "通知",
-                    "message": item.text,
-                    "emotion": item.emotion,
-                }
+        try:
+            await conn.websocket.send(
+                json.dumps(
+                    {
+                        "type": "alert",
+                        "status": "通知",
+                        "message": item.text,
+                        "emotion": item.emotion,
+                    }
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001 - 发送失败要能计数/重排，不能静默丢（muse 存量 S4）
+            self._logger.bind(tag=TAG).warning(
+                f"无声提醒发送失败（设备 {item.device_id}）: {exc}"
+            )
+            return False
         self._logger.bind(tag=TAG).info(
             f"推送无声提醒（{item.source or 'api'}）-> {item.emotion}: {item.text}"
         )
+        return True
 
 
 notify_hub = NotifyHub()

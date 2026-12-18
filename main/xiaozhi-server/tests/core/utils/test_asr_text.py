@@ -93,3 +93,18 @@ def test_correct_and_record_no_config_keeps_text(monkeypatch):
 
     assert asr_text.correct_and_record(Conn(), "今天几号") == "今天几号"
     assert asr_text.recent()[0]["text"] == "今天几号"
+
+
+def test_bad_config_does_not_crash():
+    # 无 token 的别名（纯符号）跳过；目标里的反斜杠不会被当反向引用（否则 re.error）
+    corr = {"X\\1": ["ab"], "Hermes": ["!!!"]}
+    assert asr_text.apply_corrections("ab 你好", corr) == "X\\1 你好"
+    assert asr_text.apply_corrections("!!! 你好", corr) == "!!! 你好"
+    # 正常规则不受坏规则影响
+    assert asr_text.apply_corrections("赫米斯 你好", {"Hermes": ["赫米斯", "!!!"]}) == "Hermes 你好"
+
+
+def test_bad_regex_does_not_kill_corrections():
+    corr = {"Hermes": ["赫米斯"], "X": ["a["]}
+    # "a[" 作为别名是字面量匹配（花括号不是正则）；替换后目标按字面输出
+    assert asr_text.apply_corrections("a[ 和赫米斯", corr) == "X[ 和Hermes"

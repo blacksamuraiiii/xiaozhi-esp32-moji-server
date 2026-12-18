@@ -9,16 +9,19 @@ VOICE_HINT = "（回复会被语音播报：请用中文口语简短回答，不
 
 # 招呼语按长度降序，避免 hi 先吃掉 hey/hei 的开头
 _GREETINGS = ("hey", "hei", "hi", "嗨", "嘿")
-# 句首的引语：允许「问一下 hermes 现在几点」「请问 hermes …」这类自然说法
-_LEAD_INS = ("帮我问问", "帮我问一下", "帮我问", "问一下", "问下", "问问", "请问", "麻烦", "找", "叫", "让", "跟", "和", "对")
+# 句首的引语：允许「问一下 hermes 现在几点」「请问 hermes …」这类自然说法。
+# 不收单字「对/和」：如「对 hermes 这个工具你怎么看」会被当成呼名任务派给 agent（muse 评审组合风险）。
+_LEAD_INS = ("帮我问问", "帮我问一下", "帮我问", "问一下", "问下", "问问", "请问", "麻烦", "找", "叫", "让", "跟")
 _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
 _ASCII_TOKEN = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]")
 _SEP = r"[\s,，、.。!！?？:：]*"
 _TRAILING_PUNCT = " \t\r\n,，、.。!！?？:："
 
 
-def _name_pattern(name: str) -> str:
+def _name_pattern(name: str):
     tokens = _ASCII_TOKEN.findall(name)
+    if not tokens:
+        return None
     body = r"\s*".join(re.escape(t) for t in tokens)
     if _ASCII_ALNUM.match(tokens[0]):
         body = r"(?<![A-Za-z0-9])" + body
@@ -47,11 +50,18 @@ def match_call(text: str, names):
         return None
     prefix = _prefix_pattern()
     for name in sorted([str(n).strip() for n in names if str(n).strip()], key=len, reverse=True):
-        pattern = re.compile(
-            rf"^{prefix}{_name_pattern(name)}{_SEP}(?P<rest>.*)$",
-            re.IGNORECASE | re.DOTALL,
-        )
-        found = pattern.match(stripped)
+        try:
+            body = _name_pattern(name)
+            if body is None:
+                continue
+            pattern = re.compile(
+                rf"^{prefix}{body}{_SEP}(?P<rest>.*)$",
+                re.IGNORECASE | re.DOTALL,
+            )
+            found = pattern.match(stripped)
+        except re.error:
+            # 坏配置（名字含正则异常字符等）不得让对话每句都挂掉：跳过该名。
+            continue
         if not found:
             continue
         rest = found.group("rest").strip().strip(_TRAILING_PUNCT).strip()

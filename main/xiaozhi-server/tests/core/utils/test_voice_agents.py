@@ -1,6 +1,8 @@
 """voice_agents：配置驱动的呼名分发（queue 任务中转 / command 子进程）。"""
 
 import asyncio
+import json
+import os
 import stat
 
 import pytest
@@ -225,3 +227,102 @@ async def test_command_failure_modes(tmp_path):
     slow = _script(tmp_path, "sleep 5\n")
     ok, text = await voice_agents._ask_command(_cmd_agent(slow, timeout=0.2), "x")
     assert ok is False and text == "Fake 这次没来得及回，稍后再试一次"
+
+
+# ── muse 评审修复：组合风险 / 坏配置 / 钳制超时 / 取消清理 / 即时反馈 ──────────
+
+
+def test_single_char_lead_ins_removed():
+    # 「对 hermes 这个工具你怎么看」不得被当成呼名任务派给 agent
+    assert voice_agents.find_agent("对 hermes 这个工具你怎么看") is None
+    assert voice_agents.find_agent("和 hermes 聊聊天") is None
+    # 保留的引语仍然可用
+    assert voice_agents.find_agent("让 hermes 现在几点")[1] == ("现在几点", False)
+
+
+def test_bad_names_in_config_do_not_crash_matcher():
+    # 无 token 的坏名字（纯符号）应跳过，不能 IndexError / re.error 冒泡
+    overrides = {"dsh": {"names": ["!!!", "dsh"]}}
+    assert voice_agents.find_agent("问一下 dsh 现在几点", overrides)[1] == ("现在几点", False)
+    assert voice_agents.find_agent("问一下 !!! 现在几点", overrides) is None
+
+
+def test_timeout_seconds_clamped():
+    agents = {a["id"]: a for a in voice_agents.load_agents({"hermes": {"timeout_seconds": 999}})}
+    assert agents["hermes"]["timeout_seconds"] == voice_agents.MAX_TIMEOUT_SECONDS == 110
+
+
+@pytest.mark.asyncio
+async def test_queue_cancel_discards_task():
+    agent = voice_agents.load_agents({})[1]  # dsh
+    task = asyncio.create_task(voice_agents._ask_queue(agent, "慢任务"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 取消后登记已清掉：同一 source 不会残留任务
+    assert await voice_agents.voice_tasks.next("dsh", 0.05) is None
+    # 再发一条仍能正常往返
+    async def responder():
+        got = await voice_agents.voice_tasks.next("dsh", 1.0)
+        voice_agents.voice_tasks.reply(got["id"], "三点了", True)
+
+    r = asyncio.create_task(responder())
+    ok, text = await voice_agents._ask_queue(agent, "现在几点")
+    await r
+    assert ok is True and text == "三点了"
+
+
+@pytest.mark.asyncio
+async def test_command_cancel_kills_process_group(monkeypatch):
+    kills = []
+    started = asyncio.Event()
+
+    class FakeProc:
+        pid = 4242
+        returncode = None
+
+        async def communicate(self):
+            started.set()
+            await asyncio.Future()  # 永不返回，等外层取消
+            return b"", b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(voice_agents.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(voice_agents, "_kill_process_group", lambda proc: kills.append(proc))
+    task = asyncio.create_task(voice_agents._ask_command(_cmd_agent("/fake/agent"), "x"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(kills) == 1
+
+
+@pytest.mark.asyncio
+async def test_voice_call_sends_thinking_feedback(monkeypatch):
+    sent = []
+    submitted = []
+
+    class Ws:
+        async def send(self, payload):
+            sent.append(json.loads(payload))
+
+    class Conn:
+        device_id = "dev1"
+        session_id = "s1"
+        websocket = Ws()
+
+    async def fake_ask_queue(agent, content):
+        return True, "三点了"
+
+    monkeypatch.setattr(voice_agents, "_ask_queue", fake_ask_queue)
+    monkeypatch.setattr(voice_agents, "_submit", lambda agent, conn, text: submitted.append(text))
+    assert await voice_agents.maybe_handle(Conn(), "问一下 dsh 现在几点") is True
+    assert sent and sent[0]["type"] == "stt"
+    assert sent[1]["type"] == "llm" and sent[1]["emotion"] == "thinking"
+    assert submitted == ["三点了"]

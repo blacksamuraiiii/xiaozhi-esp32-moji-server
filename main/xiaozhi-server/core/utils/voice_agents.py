@@ -23,6 +23,7 @@
 """
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -36,6 +37,8 @@ TAG = __name__
 logger = setup_logging()
 
 DEFAULT_TIMEOUT = 60
+# 板子空闲 120s 断链；等待上限必须留出余量，配置再大也钳到这里（muse 评审 Minor）。
+MAX_TIMEOUT_SECONDS = 110
 DEFAULT_MAX_CHARS = 300
 ONLY_NAME_REPLY = "我在"
 EMPTY_SUFFIX = "没回话，稍后再试一次"
@@ -141,8 +144,9 @@ def load_agents(overrides: dict | None = None) -> list:
             "log_tag": str(base.get("log_tag") or agent_id),
             "mode": mode,
             "names": names,
-            "timeout_seconds": _int_setting(
-                base.get("timeout_seconds"), DEFAULT_TIMEOUT
+            "timeout_seconds": min(
+                MAX_TIMEOUT_SECONDS,
+                _int_setting(base.get("timeout_seconds"), DEFAULT_TIMEOUT),
             ),
             "max_reply_chars": _int_setting(
                 base.get("max_reply_chars"), DEFAULT_MAX_CHARS
@@ -201,6 +205,17 @@ def _failure_reply(agent: dict, error: str, fallback: str) -> str:
     return fallback
 
 
+def _kill_process_group(proc) -> None:
+    """杀掉子进程所在进程组（子进程会派生子进程，不能只 kill 自己）。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
 async def _ask_command(agent: dict, content: str):
     """command 模式：起一次子进程，stdout 即回答。返回 (ok, text)。"""
     empty_text, timeout_text = _error_texts(agent)
@@ -229,17 +244,14 @@ async def _ask_command(agent: dict, content: str):
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        # 子进程会派生子进程（终端工具等），按进程组杀，别留孤儿
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+        _kill_process_group(proc)
         await proc.wait()
         logger.bind(tag=TAG).warning(f"{agent['log_tag']} 超时（{timeout} 秒）: {content[:80]}")
         return False, timeout_text
+    except asyncio.CancelledError:
+        # 外层取消（连接关闭/任务被取消）也要清掉子进程，不能留孤儿
+        _kill_process_group(proc)
+        raise
     if proc.returncode != 0:
         detail = (stderr or b"").decode("utf-8", "replace")[-300:]
         logger.bind(tag=TAG).error(f"{agent['log_tag']} 返回码 {proc.returncode}: {detail}")
@@ -263,6 +275,10 @@ async def _ask_queue(agent: dict, content: str):
         voice_tasks.discard(task_id)
         logger.bind(tag=TAG).warning(f"{agent['log_tag']} 超时（{timeout} 秒）: {content[:80]}")
         return False, timeout_text
+    except asyncio.CancelledError:
+        # 外层取消时把登记/在途记录一并清掉，否则该 source 会被这条残留任务楔住
+        voice_tasks.discard(task_id)
+        raise
     if not isinstance(result, dict) or not result.get("ok"):
         error = str((result or {}).get("error") or "") if isinstance(result, dict) else ""
         logger.bind(tag=TAG).warning(f"{agent['log_tag']} 任务失败: {error[:120]}")
@@ -301,6 +317,24 @@ def find_agent(text: str, overrides: dict | None = None):
     return None
 
 
+async def _send_pending_feedback(conn, text: str) -> None:
+    """呼名命中后先给板子即时反馈（识别文本 + thinking 脸），别让用户干等最久 60 秒。
+
+    只发 stt / llm 两条展示消息，不置 client_is_speaking：通知播报（notify_hub）仍按空闲状态排队。
+    """
+    ws = getattr(conn, "websocket", None)
+    if ws is None:
+        return
+    session_id = getattr(conn, "session_id", None)
+    try:
+        await ws.send(json.dumps({"type": "stt", "text": text, "session_id": session_id}))
+        await ws.send(
+            json.dumps({"type": "llm", "emotion": "thinking", "session_id": session_id})
+        )
+    except Exception as exc:  # noqa: BLE001 - 即时反馈失败不影响呼名流程
+        logger.bind(tag=TAG).warning(f"呼名即时反馈发送失败: {exc}")
+
+
 async def maybe_handle(conn, text: str) -> bool:
     """任一启用 agent 的呼名命中即处理并返回 True；否则返回 False 交给原流程。"""
     matched = find_agent(text)
@@ -314,6 +348,7 @@ async def maybe_handle(conn, text: str) -> bool:
     if only_name:
         _submit(agent, conn, ONLY_NAME_REPLY)
         return True
+    await _send_pending_feedback(conn, text)
     if agent["mode"] == "queue":
         ok, reply = await _ask_queue(agent, content)
     else:

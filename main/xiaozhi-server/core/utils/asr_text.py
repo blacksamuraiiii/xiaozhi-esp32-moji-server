@@ -39,9 +39,14 @@ def _aliases(value) -> list:
     return [str(a).strip() for a in (value or []) if str(a).strip()]
 
 
-def _alias_regex(alias: str) -> str:
-    """把一种写法变成正则：词间允许任意空格；以英文/数字开头结尾时要求整词。"""
+def _alias_regex(alias: str):
+    """把一种写法变成正则：词间允许任意空格；以英文/数字开头结尾时要求整词。
+
+    无可用 token（纯标点/表情等坏配置）返回 None，调用方跳过这条。
+    """
     tokens = _TOKEN.findall(alias)
+    if not tokens:
+        return None
     body = r"\s*".join(re.escape(t) for t in tokens)
     if _ASCII.match(tokens[0]):
         body = r"(?<![A-Za-z0-9])" + body
@@ -69,10 +74,16 @@ def _rules(corrections: dict) -> list:
                 continue
             pairs.append((alias, target))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
-    rules = [
-        (re.compile(_alias_regex(alias), re.IGNORECASE), target)
-        for alias, target in pairs
-    ]
+    rules = []
+    for alias, target in pairs:
+        body = _alias_regex(alias)
+        if body is None:
+            continue
+        try:
+            rules.append((re.compile(body, re.IGNORECASE), target))
+        except re.error:
+            # 坏配置（别名写坏）跳过，不让整张纠错表失效。
+            continue
     with _cache_lock:
         _cache["key"], _cache["rules"] = key, rules
     return rules
@@ -89,8 +100,12 @@ def apply_corrections(text: str, corrections: dict) -> str:
     if not text or not corrections:
         return text
     result = text
-    for pattern, target in _rules(corrections):
-        result = pattern.sub(target, result)
+    try:
+        for pattern, target in _rules(corrections):
+            # 函数替换：目标文字里的反斜杠等字符不会被当成正则反向引用（否则 re.error 冒泡）
+            result = pattern.sub(lambda _match, value=target: value, result)
+    except Exception:  # noqa: BLE001 - 纠错坏配置绝不挡住对话，兜底回原文
+        return text
     return result
 
 
